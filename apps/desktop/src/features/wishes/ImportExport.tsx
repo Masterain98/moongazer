@@ -33,9 +33,10 @@ type Asking = { text: string; accounts: FileAccount[] }
 export function ImportButton({ uid, primary = false }: { uid: number; primary?: boolean }) {
   const input = useRef<HTMLInputElement>(null)
   const accounts = useAccountStore(s => s.accounts)
+  const wishUids = useWishStore(s => s.wishUids)
   const known = useMemo(
-    () => new Set(accounts.flatMap(g => (g.uid === null ? [] : [g.uid]))),
-    [accounts],
+    () => new Set([uid, ...wishUids, ...accounts.flatMap(g => (g.uid === null ? [] : [g.uid]))]),
+    [accounts, uid, wishUids],
   )
   const [asking, setAsking] = useState<Asking | null>(null)
   const [picked, setPicked] = useState<ReadonlySet<number>>(new Set())
@@ -46,6 +47,9 @@ export function ImportButton({ uid, primary = false }: { uid: number; primary?: 
     setBusy(true)
     try {
       const results = await importWishFile(fileText, uids)
+      void store()
+        .refreshUids()
+        .catch(() => {})
       await store().load(uid, true)
       const misfiled = store().uid === uid ? misfiledIds(store().records).length : 0
       store().setNotice({ kind: "import", results, uid, misfiled })
