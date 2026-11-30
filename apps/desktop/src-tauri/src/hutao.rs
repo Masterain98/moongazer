@@ -17,7 +17,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use storage::{HutaoArchive, HutaoImport, Wish};
+use storage::{HutaoArchive, HutaoImport, HutaoPlanConflict, Wish};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -38,6 +38,7 @@ pub enum ImportError {
     PreviewExpired,
     InvalidSelection,
     ProjectUidRequired,
+    ProjectGoalConflict,
     Storage,
 }
 
@@ -350,8 +351,16 @@ pub async fn import_hutao(
         summaries.push((uid, &dataset.summary));
     }
     let (wish_counts, archive_counts) = storage
-        .with_db(|db| db.import_hutao(&prepared.source, now_ms(), &wishes, &archives))
-        .map_err(|_| ImportError::Storage)?;
+        .with_db(
+            |db| match db.import_hutao(&prepared.source, now_ms(), &wishes, &archives) {
+                Ok(counts) => Ok(Ok(counts)),
+                Err(error) if error.is::<HutaoPlanConflict>() => {
+                    Ok(Err(ImportError::ProjectGoalConflict))
+                }
+                Err(error) => Err(error),
+            },
+        )
+        .map_err(|_| ImportError::Storage)??;
     let mut wish_counts = wish_counts.into_iter();
     let mut archive_counts = archive_counts.into_iter();
     let results = summaries

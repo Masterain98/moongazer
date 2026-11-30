@@ -50,25 +50,38 @@ export function ImportButton({ uid, primary = false }: { uid: number; primary?: 
       void store()
         .refreshUids()
         .catch(() => {})
-      await store().load(uid, true)
-      const misfiled = store().uid === uid ? misfiledIds(store().records).length : 0
-      store().setNotice({ kind: "import", results, uid, misfiled })
-    } catch (error) {
-      store().setNotice({
-        kind: "error",
-        message: `${t.notice.importFailed}: ${toBackendError(error).message}`,
+      const active = store()
+      if (active.uid !== uid) return
+      await active.load(uid, true)
+      const loaded = store()
+      if (loaded.uid !== uid) return
+      loaded.setNotice({
+        kind: "import",
+        results,
+        uid,
+        misfiled: misfiledIds(loaded.records).length,
       })
+    } catch (error) {
+      const active = store()
+      if (active.uid === uid) {
+        active.setNotice({
+          kind: "error",
+          message: `${t.notice.importFailed}: ${toBackendError(error).message}`,
+        })
+      }
     } finally {
       setBusy(false)
     }
   }
 
   const read = async (file: File) => {
-    const fileText = await file.text()
+    let fileText: string
     let inFile: FileAccount[]
     try {
+      fileText = await file.text()
       inFile = await readWishFile(fileText)
     } catch (error) {
+      if (store().uid !== uid) return
       const failure = toBackendError(error)
       const message =
         failure.kind === "oldVersion"
@@ -79,6 +92,7 @@ export function ImportButton({ uid, primary = false }: { uid: number; primary?: 
       store().setNotice({ kind: "error", message })
       return
     }
+    if (store().uid !== uid) return
     if (inFile.length === 0) {
       store().setNotice({ kind: "error", message: t.notice.noGenshin })
     } else if (inFile.length === 1 && inFile[0]?.uid === uid) {

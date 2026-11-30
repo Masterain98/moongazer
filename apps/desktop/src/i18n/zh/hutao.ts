@@ -11,6 +11,8 @@ const errors: Record<string, string> = {
   previewExpired: "预览已失效，请重新选择来源。",
   invalidSelection: "所选档案已失效，请重新预览。",
   projectUidRequired: "请为每个选中的养成项目指定有效的原神 UID。",
+  projectGoalConflict:
+    "目标 UID 的规划中已有同一角色或武器的养成目标，且目标值不同。请调整该账号的规划，或选择其他 UID 后重试。",
   storage: "保存失败。可用同一份预览重试。",
 }
 
@@ -55,7 +57,7 @@ export const hutao = {
   viewWishes: "查看祈愿",
   viewPlanner: "查看规划",
   plannerAccount: "规划账号",
-  plannerOffline: "尚无此账号的游戏快照。同步后可按当前等级和背包计算材料缺口。",
+  plannerOffline: "此账号暂无包含详细数据的游戏快照。同步后可按当前等级和背包计算材料缺口。",
   challengeHistory: "挑战历史",
   noChallenges: "此账号暂无这项挑战的往期记录。",
   season: (n: number) => `第 ${n} 期`,

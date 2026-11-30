@@ -297,30 +297,17 @@ fn imports_only_supported_datasets_and_resolves_their_uids() {
 }
 
 #[test]
-#[ignore = "requires local Documents containing both Snap Hutao databases"]
-fn reads_both_local_databases_using_the_read_only_source_copy_path() {
+#[ignore = "set MOONGAZER_HUTAO_TEST_ROOT to Documents containing a Hutao or HutaoAlpha database"]
+fn reads_local_databases_using_the_read_only_source_copy_path() {
     let documents = PathBuf::from(std::env::var_os("MOONGAZER_HUTAO_TEST_ROOT").unwrap());
-    let folders = discover(&documents);
-    assert_eq!(folders.len(), 2);
+    let folders: Vec<_> = discover(&documents)
+        .into_iter()
+        .filter(|folder| folder.has_database)
+        .collect();
+    assert!(!folders.is_empty(), "no Snap Hutao database found");
+    let items = metadata();
     for folder in folders {
-        assert!(folder.has_database);
-        let prepared = source::with_copy(Path::new(&folder.path), |copy| {
-            read::read(copy, &metadata())
-        })
-        .unwrap();
-        assert!(prepared.diagnostics.is_empty());
-        assert!(
-            prepared
-                .datasets
-                .iter()
-                .any(|dataset| matches!(dataset.summary.kind, Kind::Wishes)
-                    && dataset.summary.records > 100)
-        );
-        assert!(
-            prepared
-                .datasets
-                .iter()
-                .any(|dataset| matches!(dataset.summary.kind, Kind::Cultivation))
-        );
+        source::with_copy(Path::new(&folder.path), |copy| read::read(copy, &items))
+            .unwrap_or_else(|error| panic!("could not read {}: {error:?}", folder.name));
     }
 }

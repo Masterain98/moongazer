@@ -33,7 +33,7 @@ use serde::Serialize;
 mod hutao;
 mod wishes;
 
-pub use hutao::{HutaoArchive, HutaoImport, hutao_goal_prefix, planner_key};
+pub use hutao::{HutaoArchive, HutaoImport, HutaoPlanConflict, hutao_goal_prefix, planner_key};
 pub use wishes::Wish;
 
 pub const FULL_SNAPSHOTS: u32 = 100;

@@ -165,6 +165,98 @@ mod tests {
     }
 
     #[test]
+    fn importing_an_older_project_revision_leaves_a_newer_revision_pending() {
+        let mut db = Db::open_in_memory().unwrap();
+        let uid = 123_456_789;
+        let old = archive("cultivation", 1, vec![json!({"entry": 1})]);
+        let latest = archive("cultivation", 2, vec![json!({"entry": 2})]);
+        db.import_hutao(
+            "Hutao",
+            1,
+            &[],
+            &[&old, &latest].map(|archive| HutaoImport {
+                uid,
+                archive,
+                goals: None,
+            }),
+        )
+        .unwrap();
+        let old_goal = json!({"id":"amber","kind":"character","key":"Amber"});
+        let new_goal = json!({"id":"lisa","kind":"character","key":"Lisa"});
+        let backup = [HutaoImport {
+            uid,
+            archive: &old,
+            goals: Some(std::slice::from_ref(&old_goal)),
+        }];
+        assert_eq!(db.import_hutao("Hutao", 2, &[], &backup).unwrap().1, [1]);
+        assert_eq!(db.import_hutao("Hutao", 3, &[], &backup).unwrap().1, [0]);
+        db.planner_with_hutao(uid, |_, entries| {
+            assert_eq!(entries, latest.entries);
+            vec![old_goal.clone(), new_goal.clone()]
+        })
+        .unwrap();
+        assert_eq!(plan(&db, uid)["goals"], json!([old_goal, new_goal]));
+        db.planner_with_hutao(uid, |_, _| panic!("already applied"))
+            .unwrap();
+    }
+
+    #[test]
+    fn conflicting_uid_correction_preserves_the_edited_goal_and_rolls_back() {
+        let mut db = Db::open_in_memory().unwrap();
+        let uid = 123_456_789;
+        let corrected_uid = 1_234_567_890;
+        let archive = archive("cultivation", 1, Vec::new());
+        let original = json!({
+            "id": format!("{}11301", hutao_goal_prefix(&archive.source_key)),
+            "kind": "weapon",
+            "key": "HarbingerOfDawn",
+            "to": { "level": 40, "phase": 1 }
+        });
+        let project = |uid| HutaoImport {
+            uid,
+            archive: &archive,
+            goals: Some(std::slice::from_ref(&original)),
+        };
+        db.import_hutao("Hutao", 1, &[], &[project(uid)]).unwrap();
+        let mut source = plan(&db, uid);
+        source["goals"][0]["to"] = json!({"level": 80, "phase": 5});
+        db.set_setting(&planner_key(uid), &source.to_string())
+            .unwrap();
+        let destination = json!({
+            "version": 1,
+            "goals": [{
+                "id": "my-weapon",
+                "kind": "weapon",
+                "key": "HarbingerOfDawn",
+                "to": { "level": 50, "phase": 2 }
+            }]
+        });
+        db.set_setting(&planner_key(corrected_uid), &destination.to_string())
+            .unwrap();
+
+        let batches = [(corrected_uid, &[wish(1, 301)][..])];
+        let correction = [project(corrected_uid)];
+        let error = db
+            .import_hutao("Hutao", 2, &batches, &correction)
+            .unwrap_err();
+        assert!(error.is::<HutaoPlanConflict>());
+        assert_eq!(plan(&db, uid), source);
+        assert_eq!(plan(&db, corrected_uid), destination);
+        assert_eq!(db.hutao_project_uids().unwrap()[&archive.source_key], uid);
+        assert!(db.wishes(corrected_uid).unwrap().is_empty());
+
+        db.set_setting(&planner_key(corrected_uid), r#"{"version":1,"goals":[]}"#)
+            .unwrap();
+        db.import_hutao("Hutao", 3, &batches, &correction).unwrap();
+        assert_eq!(plan(&db, uid)["goals"], json!([]));
+        assert_eq!(plan(&db, corrected_uid)["goals"], source["goals"]);
+        assert_eq!(
+            db.hutao_project_uids().unwrap()[&archive.source_key],
+            corrected_uid
+        );
+    }
+
+    #[test]
     fn challenge_history_shows_latest_season_per_uid_and_kind() {
         let mut db = Db::open_in_memory().unwrap();
         let uid = 123_456_789;
@@ -264,6 +356,17 @@ pub struct HutaoImport<'a> {
     pub goals: Option<&'a [Value]>,
 }
 
+#[derive(Debug)]
+pub struct HutaoPlanConflict;
+
+impl std::fmt::Display for HutaoPlanConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the destination planner already has a different target for this goal")
+    }
+}
+
+impl std::error::Error for HutaoPlanConflict {}
+
 impl Db {
     /// Writes one confirmed selection, returning new record counts in order.
     pub fn import_hutao(
@@ -350,7 +453,7 @@ impl Db {
         let tx = self.conn.transaction()?;
         let pending = {
             let mut statement = tx.prepare(
-                "SELECT project.source_key, project.entries FROM hutao_archives AS project
+                "SELECT project.id, project.source_key, project.entries FROM hutao_archives AS project
                  WHERE project.kind = 'cultivation' AND project.uid = ?1 AND NOT project.planner_applied
                    AND NOT EXISTS (
                      SELECT 1 FROM hutao_archives AS later
@@ -360,14 +463,18 @@ impl Db {
             )?;
             statement
                 .query_map([uid], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (project, entries) in pending {
+        for (revision, project, entries) in pending {
             let entries: Vec<Value> = serde_json::from_str(&entries)?;
-            append_goals(&tx, uid, &build_goals(&project, &entries))?;
-            mark_project_applied(&tx, &project)?;
+            append_goals(&tx, uid, &build_goals(&project, &entries), false)?;
+            mark_project_applied(&tx, revision)?;
         }
         let saved = tx
             .query_row(
@@ -434,24 +541,24 @@ fn import_project(
          WHERE kind = 'cultivation' AND source_key = ?2 AND uid IS NOT ?1",
         params![uid, project],
     )?;
-    let applied: bool = tx.query_row(
-        "SELECT planner_applied FROM hutao_archives
+    let (revision, applied): (i64, bool) = tx.query_row(
+        "SELECT id, planner_applied FROM hutao_archives
          WHERE kind = 'cultivation' AND source_key = ?1 AND fingerprint = ?2",
         params![project, archive.fingerprint.as_slice()],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if applied && old_uid.is_none() {
         return Ok(0);
     }
-    let added = append_goals(tx, uid, goals)?;
-    mark_project_applied(tx, project)?;
+    let added = append_goals(tx, uid, goals, false)?;
+    mark_project_applied(tx, revision)?;
     Ok(added)
 }
 
-fn mark_project_applied(tx: &Transaction<'_>, project: &str) -> Result<()> {
+fn mark_project_applied(tx: &Transaction<'_>, revision: i64) -> Result<()> {
     tx.execute(
-        "UPDATE hutao_archives SET planner_applied = 1 WHERE kind = 'cultivation' AND source_key = ?1",
-        [project],
+        "UPDATE hutao_archives SET planner_applied = 1 WHERE id = ?1",
+        [revision],
     )?;
     Ok(())
 }
@@ -501,7 +608,12 @@ fn same_goal(a: &Value, b: &Value) -> bool {
                     && b["wielder"].is_null())))
 }
 
-fn append_goals(tx: &Transaction<'_>, uid: u64, incoming: &[Value]) -> Result<usize> {
+fn append_goals(
+    tx: &Transaction<'_>,
+    uid: u64,
+    incoming: &[Value],
+    moving_project: bool,
+) -> Result<usize> {
     if incoming.is_empty() {
         return Ok(0);
     }
@@ -509,7 +621,11 @@ fn append_goals(tx: &Transaction<'_>, uid: u64, incoming: &[Value]) -> Result<us
     let goals = planner_goals(&mut doc)?;
     let before = goals.len();
     for goal in incoming {
-        if !goals.iter().any(|saved| same_goal(saved, goal)) {
+        if let Some(saved) = goals.iter().find(|saved| same_goal(saved, goal)) {
+            if moving_project && saved["to"] != goal["to"] {
+                return Err(HutaoPlanConflict.into());
+            }
+        } else {
             goals.push(goal.clone());
         }
     }
@@ -537,7 +653,7 @@ fn move_project_goals(tx: &Transaction<'_>, project: &str, from: u64, to: u64) -
         }
     });
     if !moved.is_empty() {
-        append_goals(tx, to, &moved)?;
+        append_goals(tx, to, &moved, true)?;
         write_planner(tx, from, &doc)?;
     }
     Ok(())

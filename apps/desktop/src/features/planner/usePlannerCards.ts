@@ -27,7 +27,7 @@ export function usePlannerCards(preference?: { selected: number | null; fallback
   )
   const snapshot = uid === currentUid ? current.snapshot : group && latestKept(group)
   const entry = useAccountStore(s => (snapshot ? s.entries[snapshot.id] : undefined))
-  const offline = preference !== undefined && uid !== null && snapshot === undefined
+  const offline = preference !== undefined && uid !== null && !snapshot?.hasRaw
   const account = offline ? EMPTY_ACCOUNT : entry?.status === "ready" ? entry.account : undefined
   const page = usePage()
   const active = page === (preference ? "planner" : "overview")

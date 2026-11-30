@@ -14,6 +14,8 @@ const errors: Record<string, string> = {
   previewExpired: "The preview has expired. Choose the source again.",
   invalidSelection: "This selection is no longer available. Preview the source again.",
   projectUidRequired: "Choose a valid Genshin Impact UID for each selected upgrade project.",
+  projectGoalConflict:
+    "The destination UID already has a different target for a goal being moved. Adjust that account’s plan or choose another UID, then retry.",
   storage: "Could not save the import. You can retry from this preview.",
 }
 
@@ -60,7 +62,7 @@ export const hutao: Text["hutao"] = {
   viewPlanner: "View planner",
   plannerAccount: "Planner account",
   plannerOffline:
-    "This account has no game snapshot yet. Sync it to calculate material needs from its current levels and inventory.",
+    "This account has no detailed game snapshot. Sync it to calculate material needs from its current levels and inventory.",
   challengeHistory: "Challenge history",
   noChallenges: "This account has no past records for this challenge.",
   season: n => `Season ${n}`,
