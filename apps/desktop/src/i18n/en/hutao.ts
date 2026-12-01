@@ -94,6 +94,8 @@ export const hutao: Text["hutao"] = {
       serviceUnavailable: "The Hutao backup service is unavailable. Try again later.",
       invalidSelection: "Some selected backups are unavailable. Sign in again to refresh the list.",
       invalidBackup: "Could not read the wish backup. Try again later.",
+      backupTooLarge:
+        "The backup data exceeds the restore size limit. Try selecting fewer accounts.",
       storage: "Could not save the wish records. Try again.",
     },
   },

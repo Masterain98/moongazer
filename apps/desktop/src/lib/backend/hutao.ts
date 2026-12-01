@@ -179,6 +179,17 @@ export async function importHutao(session: number, selections: HutaoSelection[])
 type HutaoBackupEntry = { uid: number; itemCount: number }
 type HutaoRestoreResult = { uid: number; added: number; known: number; unknownItems: number }
 
+// Keep reservations ordered even if a previous dialog closes before its IPC reply.
+let pendingReservation: Promise<unknown> = Promise.resolve()
+
+export function beginHutaoRestore(attempt: string) {
+  const reservation = pendingReservation
+    .catch(() => {})
+    .then(() => call("begin_hutao_restore", { attempt }))
+  pendingReservation = reservation
+  return reservation
+}
+
 export async function loginHutaoRestore(attempt: string, email: string, password: string) {
   return list(
     await call("login_hutao_restore", { attempt, email, password }),

@@ -6,7 +6,12 @@ import { CloudDownload, LoaderCircle } from "lucide-react"
 import { type FormEvent, useEffect, useId, useRef, useState } from "react"
 import { CheckboxField } from "@/components/CheckboxField"
 import { text } from "@/i18n"
-import { cancelHutaoRestore, loginHutaoRestore, restoreHutaoWishes } from "@/lib/backend/hutao"
+import {
+  beginHutaoRestore,
+  cancelHutaoRestore,
+  loginHutaoRestore,
+  restoreHutaoWishes,
+} from "@/lib/backend/hutao"
 import { toBackendError } from "@/lib/backend/shared"
 import { formatNumber } from "@/lib/format"
 import { useAppearanceStore } from "@/stores/appearanceStore"
@@ -64,14 +69,17 @@ export function HutaoCloudRestore() {
     attempt.current = id
     setBusy(true)
     setError(null)
-    const request = loginHutaoRestore(id, emailField.value, passwordField.value)
+    const email = emailField.value
+    const password = passwordField.value
     passwordField.value = ""
     try {
-      const entries = await request
+      await beginHutaoRestore(id)
       if (attempt.current !== id) {
         void cancelHutaoRestore(id).catch(() => {})
         return
       }
+      const entries = await loginHutaoRestore(id, email, password)
+      if (attempt.current !== id) return
       setStep({ kind: "select", entries })
     } catch (failed) {
       if (attempt.current === id)

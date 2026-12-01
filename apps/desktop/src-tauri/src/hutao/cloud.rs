@@ -26,6 +26,9 @@ use crate::wishes::{GACHA_TYPES, now_ms};
 
 const HOMA: &str = "https://homa.snapgenshin.com";
 const LOGIN_FAILED: i32 = 514_002;
+const MAX_BACKUP_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESTORE_RECORDS: usize = 250_000;
+const MAX_PASSPORT_BYTES: usize = 1024 * 1024;
 // The public RSA key used by Snap Hutao's Passport v2 client, as DER in Base64.
 const PASSPORT_KEY: &str = concat!(
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5W2SEyZSlP2zBI1Sn8Gd",
@@ -45,6 +48,7 @@ pub enum RestoreError {
     ServiceUnavailable,
     InvalidSelection,
     InvalidBackup,
+    BackupTooLarge,
     Canceled,
     Storage,
 }
@@ -53,8 +57,23 @@ pub enum RestoreError {
 pub struct RestoreState(Mutex<Option<Attempt>>);
 
 struct Attempt {
-    id: String,
-    passport: Option<Arc<Passport>>,
+    id: Arc<str>,
+    phase: AttemptPhase,
+}
+
+enum AttemptPhase {
+    Ready,
+    LoggingIn,
+    Active(Arc<Passport>),
+}
+
+impl Attempt {
+    fn into_passport(self) -> Option<Arc<Passport>> {
+        match self.phase {
+            AttemptPhase::Active(passport) => Some(passport),
+            _ => None,
+        }
+    }
 }
 
 struct Passport {
@@ -98,6 +117,16 @@ pub struct Restored {
     unknown_items: usize,
 }
 
+// Only a reserved attempt can start a login.
+#[tauri::command]
+pub async fn begin_hutao_restore(
+    state: State<'_, RestoreState>,
+    attempt: String,
+) -> Result<(), RestoreError> {
+    revoke(state.begin(attempt)?.and_then(Attempt::into_passport));
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn login_hutao_restore(
     state: State<'_, RestoreState>,
@@ -105,36 +134,22 @@ pub async fn login_hutao_restore(
     email: String,
     password: String,
 ) -> Result<Vec<BackupEntry>, RestoreError> {
-    let login = Passport::login_request(email, password)?;
-    let previous = state
-        .0
-        .lock()
-        .map_err(|_| RestoreError::Canceled)?
-        .replace(Attempt {
-            id: attempt.clone(),
-            passport: None,
-        });
-    revoke(previous.and_then(|previous| previous.passport));
-
-    let passport = match Passport::login(login).await {
+    let ticket = state.claim(&attempt)?;
+    let login = async { Passport::login(Passport::login_request(email, password)?).await };
+    let passport = match login.await {
         Ok(passport) => Arc::new(passport),
         Err(error) => {
-            let _ = state.take(&attempt);
+            state.finish_login(&ticket, None)?;
             return Err(error);
         }
     };
     let entries = passport.entries().await;
-    let mut current = state.0.lock().map_err(|_| RestoreError::Canceled)?;
-    let Some(active) = current.as_mut().filter(|active| active.id == attempt) else {
-        revoke(Some(passport));
-        return Err(RestoreError::Canceled);
-    };
-    if matches!(&entries, Ok(entries) if !entries.is_empty()) {
-        active.passport = Some(passport);
-    } else {
-        *current = None;
+    let retain = matches!(&entries, Ok(entries) if !entries.is_empty());
+    let finished = state.finish_login(&ticket, retain.then(|| passport.clone()));
+    if !retain || finished.is_err() {
         revoke(Some(passport));
     }
+    finished?;
     entries
 }
 
@@ -156,18 +171,16 @@ pub async fn restore_hutao_wishes(
     {
         return Err(RestoreError::InvalidSelection);
     }
-    let passport = state
-        .0
-        .lock()
-        .map_err(|_| RestoreError::Canceled)?
-        .as_ref()
-        .filter(|active| active.id == attempt)
-        .and_then(|active| active.passport.clone())
-        .ok_or(RestoreError::Canceled)?;
+    let passport = state.passport(&attempt)?;
     let mut batches = Vec::with_capacity(uids.len());
+    let mut remaining = MAX_RESTORE_RECORDS;
     for uid in uids {
         drop(state.lock_passport(&passport)?);
-        let wishes = passport.retrieve(uid, &items).await?;
+        if remaining == 0 {
+            return Err(RestoreError::BackupTooLarge);
+        }
+        let wishes = passport.retrieve(uid, &items, remaining).await?;
+        remaining -= wishes.len();
         batches.push((uid, wishes));
     }
     let imports = batches
@@ -202,20 +215,75 @@ pub async fn cancel_hutao_restore(
     state: State<'_, RestoreState>,
     attempt: String,
 ) -> Result<(), RestoreError> {
-    revoke(state.take(&attempt)?.and_then(|attempt| attempt.passport));
+    revoke(state.take(&attempt)?.and_then(Attempt::into_passport));
     Ok(())
 }
 
 impl RestoreState {
+    fn begin(&self, id: String) -> Result<Option<Attempt>, RestoreError> {
+        let mut current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
+        if current.as_ref().is_some_and(|active| *active.id == id) {
+            return Err(RestoreError::Canceled);
+        }
+        Ok(current.replace(Attempt {
+            id: Arc::from(id),
+            phase: AttemptPhase::Ready,
+        }))
+    }
+
+    fn claim(&self, id: &str) -> Result<Arc<str>, RestoreError> {
+        let mut current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
+        let active = current
+            .as_mut()
+            .filter(|active| &*active.id == id && matches!(active.phase, AttemptPhase::Ready))
+            .ok_or(RestoreError::Canceled)?;
+        active.phase = AttemptPhase::LoggingIn;
+        Ok(active.id.clone())
+    }
+
+    fn finish_login(
+        &self,
+        ticket: &Arc<str>,
+        passport: Option<Arc<Passport>>,
+    ) -> Result<(), RestoreError> {
+        let mut current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
+        let active = current
+            .as_mut()
+            .filter(|active| {
+                Arc::ptr_eq(&active.id, ticket) && matches!(active.phase, AttemptPhase::LoggingIn)
+            })
+            .ok_or(RestoreError::Canceled)?;
+        if let Some(passport) = passport {
+            active.phase = AttemptPhase::Active(passport);
+        } else {
+            *current = None;
+        }
+        Ok(())
+    }
+
+    fn passport(&self, id: &str) -> Result<Arc<Passport>, RestoreError> {
+        let current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
+        if let Some(Attempt {
+            id: active_id,
+            phase: AttemptPhase::Active(passport),
+        }) = current.as_ref()
+            && &**active_id == id
+        {
+            return Ok(passport.clone());
+        }
+        Err(RestoreError::Canceled)
+    }
+
     fn lock_passport(
         &self,
         passport: &Arc<Passport>,
     ) -> Result<MutexGuard<'_, Option<Attempt>>, RestoreError> {
         let current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
-        if current
-            .as_ref()
-            .and_then(|active| active.passport.as_ref())
-            .is_some_and(|active| Arc::ptr_eq(active, passport))
+        if let Some(Attempt {
+            phase: AttemptPhase::Active(active),
+            ..
+        }) = current.as_ref()
+            && Arc::ptr_eq(active, passport)
         {
             return Ok(current);
         }
@@ -224,7 +292,7 @@ impl RestoreState {
 
     fn take(&self, id: &str) -> Result<Option<Attempt>, RestoreError> {
         let mut current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
-        if current.as_ref().is_some_and(|attempt| attempt.id == id) {
+        if current.as_ref().is_some_and(|attempt| &*attempt.id == id) {
             return Ok(current.take());
         }
         Ok(None)
@@ -234,18 +302,33 @@ impl RestoreState {
 fn revoke(passport: Option<Arc<Passport>>) {
     if let Some(passport) = passport {
         tauri::async_runtime::spawn(async move {
-            let _ = post_json(
-                passport
+            for _ in 0..2 {
+                let request = passport
                     .client
                     .post(format!("{HOMA}/Passport/v2/RevokeToken"))
                     .bearer_auth(&passport.access_token)
-                    .timeout(Duration::from_secs(5)),
-                json!({ "DeviceId": passport.encrypted_device_id }),
-            )
-            .send()
-            .await;
+                    .timeout(Duration::from_secs(5));
+                let body = json!({ "DeviceId": passport.encrypted_device_id });
+                if let Ok((status, bytes)) =
+                    response(post_json(request, body), MAX_PASSPORT_BYTES).await
+                {
+                    if revocation_succeeded(status, &bytes) {
+                        return;
+                    }
+                    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                        break;
+                    }
+                }
+            }
+            tracing::warn!("could not revoke the Hutao Passport refresh token");
         });
     }
+}
+
+fn revocation_succeeded(status: StatusCode, bytes: &[u8]) -> bool {
+    status.is_success()
+        && serde_json::from_slice::<Envelope<Value>>(bytes)
+            .is_ok_and(|envelope| envelope.retcode == 0)
 }
 
 struct LoginRequest {
@@ -257,15 +340,23 @@ struct LoginRequest {
 
 impl Passport {
     fn login_request(email: String, password: String) -> Result<LoginRequest, RestoreError> {
-        let email = email.trim();
-        if email.is_empty() || password.is_empty() {
-            return Err(RestoreError::InvalidCredentials);
-        }
         let key = STANDARD
             .decode(PASSPORT_KEY)
             .map_err(|_| RestoreError::ServiceUnavailable)?;
         let key = RsaPublicKey::from_public_key_der(&key)
             .map_err(|_| RestoreError::ServiceUnavailable)?;
+        Self::login_request_with_key(&key, &email, password)
+    }
+
+    fn login_request_with_key(
+        key: &RsaPublicKey,
+        email: &str,
+        password: String,
+    ) -> Result<LoginRequest, RestoreError> {
+        let email = email.trim();
+        if email.is_empty() || password.is_empty() {
+            return Err(RestoreError::InvalidCredentials);
+        }
         let encrypt = |text: &str| {
             key.encrypt(&mut OsRng, Oaep::new::<Sha1>(), text.as_bytes())
                 .map(|bytes| STANDARD.encode(bytes))
@@ -301,9 +392,9 @@ impl Passport {
             .post(format!("{HOMA}/Passport/v2/Login"))
             .header("x-hutao-device-id", login.device_id)
             .header("x-hutao-device-name", "Moongazer");
-        let (status, bytes) = response(post_json(request, login.credentials)).await?;
-        let data: LoginData =
-            read_envelope(status, bytes.as_ref(), RestoreError::InvalidCredentials)?;
+        let (status, bytes) =
+            response(post_json(request, login.credentials), MAX_PASSPORT_BYTES).await?;
+        let data: LoginData = read_envelope(status, &bytes, RestoreError::InvalidCredentials)?;
         if data.access_token.is_empty() {
             return Err(RestoreError::ServiceUnavailable);
         }
@@ -319,9 +410,8 @@ impl Passport {
             .client
             .get(format!("{HOMA}/GachaLog/Entries"))
             .bearer_auth(&self.access_token);
-        let (status, bytes) = response(request).await?;
-        let entries: Vec<CloudEntry> =
-            read_envelope(status, bytes.as_ref(), RestoreError::SessionExpired)?;
+        let (status, bytes) = response(request, MAX_PASSPORT_BYTES).await?;
+        let entries: Vec<CloudEntry> = read_envelope(status, &bytes, RestoreError::SessionExpired)?;
         entries
             .into_iter()
             .map(|entry| {
@@ -338,6 +428,7 @@ impl Passport {
         &self,
         uid: u64,
         items: &HashMap<u32, ItemMeta>,
+        remaining: usize,
     ) -> Result<Vec<Wish>, RestoreError> {
         let request = self
             .client
@@ -350,8 +441,8 @@ impl Passport {
             "Uid": uid.to_string(),
             "EndIds": { "100": 0, "200": 0, "301": 0, "302": 0, "500": 0 },
         });
-        let (status, bytes) = response(post_json(request, body)).await?;
-        parse_wishes(status, bytes.as_ref(), items)
+        let (status, bytes) = response(post_json(request, body), MAX_BACKUP_BYTES).await?;
+        parse_wishes(status, &bytes, items, remaining)
     }
 }
 
@@ -361,16 +452,35 @@ fn post_json(request: RequestBuilder, body: Value) -> RequestBuilder {
         .body(body.to_string())
 }
 
-async fn response(request: RequestBuilder) -> Result<(StatusCode, impl AsRef<[u8]>), RestoreError> {
-    let response = request
+async fn response(
+    request: RequestBuilder,
+    limit: usize,
+) -> Result<(StatusCode, Vec<u8>), RestoreError> {
+    let mut response = request
         .send()
         .await
         .map_err(|_| RestoreError::ServiceUnavailable)?;
     let status = response.status();
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    if !status.is_success() {
+        return Ok((status, bytes));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(RestoreError::BackupTooLarge);
+    }
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|_| RestoreError::ServiceUnavailable)?;
+        .map_err(|_| RestoreError::ServiceUnavailable)?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(RestoreError::BackupTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     Ok((status, bytes))
 }
 
@@ -418,10 +528,14 @@ fn parse_wishes(
     status: StatusCode,
     bytes: &[u8],
     items: &HashMap<u32, ItemMeta>,
+    remaining: usize,
 ) -> Result<Vec<Wish>, RestoreError> {
     let entries: Vec<CloudWish> = read_envelope(status, bytes, RestoreError::SessionExpired)?;
     if entries.is_empty() {
         return Err(RestoreError::InvalidSelection);
+    }
+    if entries.len() > remaining {
+        return Err(RestoreError::BackupTooLarge);
     }
     let invalid = RestoreError::InvalidBackup;
     entries

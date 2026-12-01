@@ -22,6 +22,7 @@ const cloudErrors: Record<string, string> = {
   serviceUnavailable: "暂时无法连接胡桃备份恢复服务，请稍后重试。",
   invalidSelection: "部分所选备份已无法恢复，请重新登录以刷新列表。",
   invalidBackup: "无法读取备份中的祈愿数据，请稍后重试。",
+  backupTooLarge: "备份数据超过恢复大小限制。可以减少选中的账号后重试。",
   storage: "保存祈愿记录失败，请重试。",
 }
 

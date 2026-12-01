@@ -153,6 +153,7 @@ fn main() {
             hutao::preview_hutao,
             hutao::cancel_hutao_preview,
             hutao::import_hutao,
+            hutao::cloud::begin_hutao_restore,
             hutao::cloud::login_hutao_restore,
             hutao::cloud::restore_hutao_wishes,
             hutao::cloud::cancel_hutao_restore,
