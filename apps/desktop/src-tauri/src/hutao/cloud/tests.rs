@@ -5,15 +5,17 @@
 
 use super::*;
 
-const BACKUP: &[u8] = br#"{
-  "info": { "version": "v4.1" },
-  "hk4e": [
-    { "uid": "100000001", "timezone": 0, "list": [
-      { "id": "9007199254740993", "gacha_type": "400", "uigf_gacha_type": "301", "item_id": "10000002", "time": "2025-01-01 00:30:00" }
-    ] },
-    { "uid": "100000002", "timezone": 0, "list": [
-      { "id": "9007199254740994", "gacha_type": "302", "item_id": "420", "time": "2025-01-01 00:30:00" }
-    ] }
+const FIRST_UID: &[u8] = br#"{
+  "retcode": 0,
+  "data": [
+    { "Id": "9007199254740993", "GachaType": 400, "QueryType": 301, "ItemId": 10000002, "Time": "2025-01-01T08:30:00+08:00" }
+  ]
+}"#;
+
+const SECOND_UID: &[u8] = br#"{
+  "retcode": 0,
+  "data": [
+    { "Id": "9007199254740994", "GachaType": 302, "QueryType": 302, "ItemId": 420, "Time": "2025-01-01T00:30:00Z" }
   ]
 }"#;
 
@@ -71,7 +73,16 @@ fn restores_all_selected_accounts_and_skips_existing_ids() {
             rank: 5,
         },
     )]);
-    let batches = parse_backup(BACKUP, [100_000_001, 100_000_002].into(), &items).unwrap();
+    let batches = [
+        (
+            100_000_001,
+            parse_wishes(StatusCode::OK, FIRST_UID, &items).unwrap(),
+        ),
+        (
+            100_000_002,
+            parse_wishes(StatusCode::OK, SECOND_UID, &items).unwrap(),
+        ),
+    ];
     let imports = batches
         .iter()
         .map(|(uid, rows)| (*uid, rows.as_slice()))
@@ -94,21 +105,20 @@ fn restores_all_selected_accounts_and_skips_existing_ids() {
 }
 
 #[test]
-fn rejects_the_entire_download_if_a_selected_uid_is_missing_or_contains_invalid_data() {
+fn rejects_unavailable_uids_and_malformed_records() {
     let items = HashMap::new();
     assert_eq!(
-        parse_backup(BACKUP, [100_000_001, 100_000_003].into(), &items).err(),
-        Some(RestoreError::InvalidBackup),
+        parse_wishes(StatusCode::OK, br#"{"retcode":0,"data":[]}"#, &items).err(),
+        Some(RestoreError::InvalidSelection),
     );
-    let mut malformed = serde_json::from_slice::<Value>(BACKUP).unwrap();
-    malformed["hk4e"][1]["list"][0]["time"] = json!("2025-02-30 12:00:00");
     assert_eq!(
-        parse_backup(
-            malformed.to_string().as_bytes(),
-            [100_000_001, 100_000_002].into(),
-            &items
-        )
-        .err(),
+        parse_wishes(StatusCode::OK, br#"{"retcode":514002}"#, &items).err(),
+        Some(RestoreError::SessionExpired),
+    );
+    let mut malformed = serde_json::from_slice::<Value>(SECOND_UID).unwrap();
+    malformed["data"][0]["Time"] = json!("2025-02-30T12:00:00Z");
+    assert_eq!(
+        parse_wishes(StatusCode::OK, malformed.to_string().as_bytes(), &items).err(),
         Some(RestoreError::InvalidBackup),
     );
 }

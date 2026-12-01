@@ -4,12 +4,12 @@
 //! A short-lived Passport session to restore only the wishes a user selects.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::NaiveDateTime;
+use chrono::DateTime;
 use reqwest::{Client, RequestBuilder, StatusCode, header::CONTENT_TYPE, redirect::Policy};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::rand_core::{OsRng, RngCore};
@@ -164,25 +164,20 @@ pub async fn restore_hutao_wishes(
         .filter(|active| active.id == attempt)
         .and_then(|active| active.passport.clone())
         .ok_or(RestoreError::Canceled)?;
-    let batches = {
-        let download = passport.download(&uids).await?;
-        parse_backup(download.as_ref(), selected, &items)?
-    };
+    let mut batches = Vec::with_capacity(uids.len());
+    for uid in uids {
+        drop(state.lock_passport(&passport)?);
+        let wishes = passport.retrieve(uid, &items).await?;
+        batches.push((uid, wishes));
+    }
     let imports = batches
         .iter()
         .map(|(uid, rows)| (*uid, rows.as_slice()))
         .collect::<Vec<_>>();
 
-    // Cancel and commit are mutually exclusive. The network and parsing run
-    // before taking either the session lock or the storage lock.
-    let mut current = state.0.lock().map_err(|_| RestoreError::Canceled)?;
-    if !current
-        .as_ref()
-        .and_then(|active| active.passport.as_ref())
-        .is_some_and(|active| Arc::ptr_eq(active, &passport))
-    {
-        return Err(RestoreError::Canceled);
-    }
+    // Fetch and validate every selected account before writing any wishes.
+    // Holding the session lock during commit makes it mutually exclusive with cancel.
+    let mut current = state.lock_passport(&passport)?;
     let (counts, _) = storage
         .with_db(|db| db.import_hutao("HutaoCloud", now_ms(), &imports, &[]))
         .map_err(|_| RestoreError::Storage)?;
@@ -212,6 +207,21 @@ pub async fn cancel_hutao_restore(
 }
 
 impl RestoreState {
+    fn lock_passport(
+        &self,
+        passport: &Arc<Passport>,
+    ) -> Result<MutexGuard<'_, Option<Attempt>>, RestoreError> {
+        let current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
+        if current
+            .as_ref()
+            .and_then(|active| active.passport.as_ref())
+            .is_some_and(|active| Arc::ptr_eq(active, passport))
+        {
+            return Ok(current);
+        }
+        Err(RestoreError::Canceled)
+    }
+
     fn take(&self, id: &str) -> Result<Option<Attempt>, RestoreError> {
         let mut current = self.0.lock().map_err(|_| RestoreError::Canceled)?;
         if current.as_ref().is_some_and(|attempt| attempt.id == id) {
@@ -307,7 +317,7 @@ impl Passport {
     async fn entries(&self) -> Result<Vec<BackupEntry>, RestoreError> {
         let request = self
             .client
-            .get(format!("{HOMA}/GachaLog/Restore/Entries"))
+            .get(format!("{HOMA}/GachaLog/Entries"))
             .bearer_auth(&self.access_token);
         let (status, bytes) = response(request).await?;
         let entries: Vec<CloudEntry> =
@@ -324,31 +334,24 @@ impl Passport {
             .collect()
     }
 
-    async fn download(&self, uids: &[u64]) -> Result<impl AsRef<[u8]>, RestoreError> {
+    async fn retrieve(
+        &self,
+        uid: u64,
+        items: &HashMap<u32, ItemMeta>,
+    ) -> Result<Vec<Wish>, RestoreError> {
         let request = self
             .client
-            .post(format!("{HOMA}/GachaLog/Restore/Download"))
+            .post(format!("{HOMA}/GachaLog/Retrieve"))
             .bearer_auth(&self.access_token)
             .timeout(Duration::from_secs(120));
-        let uids = uids.iter().map(u64::to_string).collect::<Vec<_>>();
-        let (status, bytes) = response(post_json(request, json!({ "Uids": uids }))).await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(RestoreError::SessionExpired);
-        }
-        if status == StatusCode::FORBIDDEN || status == StatusCode::BAD_REQUEST {
-            return Err(RestoreError::InvalidSelection);
-        }
-        if status == StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(RestoreError::InvalidBackup);
-        }
-        if !status.is_success() {
-            return Err(RestoreError::ServiceUnavailable);
-        }
-        if let Ok(fault) = serde_json::from_slice::<Envelope<serde::de::IgnoredAny>>(bytes.as_ref())
-        {
-            return Err(business_error(fault.retcode, RestoreError::SessionExpired));
-        }
-        Ok(bytes)
+        // Zero requests every record in a query pool. Both character banners
+        // use pool 301, with the original banner type preserved in each record.
+        let body = json!({
+            "Uid": uid.to_string(),
+            "EndIds": { "100": 0, "200": 0, "301": 0, "302": 0, "500": 0 },
+        });
+        let (status, bytes) = response(post_json(request, body)).await?;
+        parse_wishes(status, bytes.as_ref(), items)
     }
 }
 
@@ -384,43 +387,19 @@ fn read_envelope<T: DeserializeOwned>(
     }
     let envelope: Envelope<T> =
         serde_json::from_slice(bytes).map_err(|_| RestoreError::ServiceUnavailable)?;
-    if envelope.retcode != 0 {
-        return Err(business_error(envelope.retcode, login_error));
-    }
-    envelope.data.ok_or(RestoreError::ServiceUnavailable)
-}
-
-fn business_error(code: i32, login_error: RestoreError) -> RestoreError {
-    if code == LOGIN_FAILED {
-        login_error
-    } else {
-        RestoreError::ServiceUnavailable
+    match envelope.retcode {
+        0 => envelope.data.ok_or(RestoreError::ServiceUnavailable),
+        LOGIN_FAILED => Err(login_error),
+        _ => Err(RestoreError::ServiceUnavailable),
     }
 }
 
 #[derive(Deserialize)]
-struct Backup {
-    info: BackupInfo,
-    hk4e: Vec<BackupAccount>,
-}
-
-#[derive(Deserialize)]
-struct BackupInfo {
-    version: String,
-}
-
-#[derive(Deserialize)]
-struct BackupAccount {
-    uid: String,
-    timezone: i32,
-    list: Vec<BackupWish>,
-}
-
-#[derive(Deserialize)]
-struct BackupWish {
+#[serde(rename_all = "PascalCase")]
+struct CloudWish {
     id: String,
-    gacha_type: String,
-    item_id: String,
+    gacha_type: u32,
+    item_id: u32,
     time: String,
 }
 
@@ -435,63 +414,36 @@ fn parse_uid(uid: &str) -> Option<u64> {
     Some(number)
 }
 
-fn parse_backup(
+fn parse_wishes(
+    status: StatusCode,
     bytes: &[u8],
-    mut selected: HashSet<u64>,
     items: &HashMap<u32, ItemMeta>,
-) -> Result<Vec<(u64, Vec<Wish>)>, RestoreError> {
-    let invalid = RestoreError::InvalidBackup;
-    let backup: Backup = serde_json::from_slice(bytes).map_err(|_| invalid)?;
-    if backup.info.version != "v4.1" || backup.hk4e.len() != selected.len() {
-        return Err(invalid);
+) -> Result<Vec<Wish>, RestoreError> {
+    let entries: Vec<CloudWish> = read_envelope(status, bytes, RestoreError::SessionExpired)?;
+    if entries.is_empty() {
+        return Err(RestoreError::InvalidSelection);
     }
-    backup
-        .hk4e
+    let invalid = RestoreError::InvalidBackup;
+    entries
         .into_iter()
-        .map(|account| {
-            let uid = parse_uid(&account.uid).ok_or(invalid)?;
-            if !selected.remove(&uid) || account.timezone != 0 || account.list.is_empty() {
+        .map(|entry| {
+            let id = entry.id.parse::<i64>().map_err(|_| invalid)?;
+            if id <= 0 || entry.item_id == 0 || !GACHA_TYPES.contains(&entry.gacha_type) {
                 return Err(invalid);
             }
-            let wishes = account
-                .list
-                .into_iter()
-                .map(|entry| {
-                    let id = entry
-                        .id
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|&id| id > 0)
-                        .ok_or(invalid)?;
-                    let gacha_type = entry
-                        .gacha_type
-                        .parse()
-                        .ok()
-                        .filter(|kind| GACHA_TYPES.contains(kind))
-                        .ok_or(invalid)?;
-                    let item_id = entry
-                        .item_id
-                        .parse()
-                        .ok()
-                        .filter(|&id| id > 0)
-                        .ok_or(invalid)?;
-                    let time = NaiveDateTime::parse_from_str(&entry.time, "%Y-%m-%d %H:%M:%S")
-                        .map_err(|_| invalid)?
-                        .and_utc()
-                        .timestamp_millis();
-                    let (name, item_type, rank) = ItemMeta::fields(items.get(&item_id));
-                    Ok(Wish {
-                        id: id as u64,
-                        gacha_type,
-                        item_id,
-                        name,
-                        item_type,
-                        rank,
-                        time,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((uid, wishes))
+            let time = DateTime::parse_from_rfc3339(&entry.time)
+                .map_err(|_| invalid)?
+                .timestamp_millis();
+            let (name, item_type, rank) = ItemMeta::fields(items.get(&entry.item_id));
+            Ok(Wish {
+                id: id as u64,
+                gacha_type: entry.gacha_type,
+                item_id: entry.item_id,
+                name,
+                item_type,
+                rank,
+                time,
+            })
         })
         .collect()
 }
