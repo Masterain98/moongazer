@@ -176,6 +176,35 @@ export async function importHutao(session: number, selections: HutaoSelection[])
   )
 }
 
+type HutaoBackupEntry = { uid: number; itemCount: number }
+type HutaoRestoreResult = { uid: number; added: number; known: number; unknownItems: number }
+
+export async function loginHutaoRestore(attempt: string, email: string, password: string) {
+  return list(
+    await call("login_hutao_restore", { attempt, email, password }),
+    (item): item is HutaoBackupEntry =>
+      isRecord(item) && integer(item.uid) && integer(item.itemCount),
+    "Snap Hutao cloud backups",
+  )
+}
+
+export async function restoreHutaoWishes(attempt: string, uids: number[]) {
+  return list(
+    await call("restore_hutao_wishes", { attempt, uids, items: itemMetadata() }),
+    (item): item is HutaoRestoreResult =>
+      isRecord(item) &&
+      integer(item.uid) &&
+      integer(item.added) &&
+      integer(item.known) &&
+      integer(item.unknownItems),
+    "Snap Hutao cloud restore results",
+  )
+}
+
+export async function cancelHutaoRestore(attempt: string) {
+  await call("cancel_hutao_restore", { attempt })
+}
+
 export async function getHutaoUids(which: "planner" | "challenges") {
   return list(
     await call(which === "planner" ? "hutao_planner_uids" : "challenge_history_uids"),
