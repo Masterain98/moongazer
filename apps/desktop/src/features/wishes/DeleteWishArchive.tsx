@@ -11,6 +11,7 @@ import { parseRoute } from "@/lib/route"
 import { useAccountStore } from "@/stores/accountStore"
 import { useAppearanceStore } from "@/stores/appearanceStore"
 import { sameWishArchive, useWishStore, type WishArchiveTarget } from "@/stores/wishStore"
+import { isShownWishArchive } from "./wishAccount"
 
 const t = text.wishes.deleteArchive
 
@@ -24,10 +25,12 @@ function archiveLabel(name: string, uid: number, masked: boolean) {
 
 export function DeleteWishArchive({
   target,
+  accountToken,
   name,
   onClose,
 }: {
   target: WishArchiveTarget
+  accountToken: number | null
   name: string
   onClose: () => void
 }) {
@@ -51,11 +54,9 @@ export function DeleteWishArchive({
     if (typed !== t.keyword) return
     // The old snapshot may briefly remain on screen while a newly selected account loads.
     const account = useAccountStore.getState()
-    const current = account.shown?.uid ?? store.wishUids[0] ?? null
     const route = parseRoute(location.hash)
     if (
-      current !== target.uid ||
-      (account.group?.uid != null && account.group.uid !== target.uid) ||
+      !isShownWishArchive(account, store.wishUids, target.uid, accountToken) ||
       route.page !== "wishes" ||
       (route.param && route.param !== "records")
     ) {

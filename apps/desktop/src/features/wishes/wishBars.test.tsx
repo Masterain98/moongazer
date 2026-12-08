@@ -83,7 +83,12 @@ describe("per-pool interval charts", () => {
       />,
     )
     expect(html).toContain(a.barScale(11))
-    expect(html).toContain("width:100%")
+    const historicalWidths = [...html.matchAll(/<li>(.*?)<\/li>/gs)].map(([, row]) =>
+      Number(/<i style="width:([\d.]+)%"/.exec(row ?? "")?.[1]),
+    )
+    expect(historicalWidths).toHaveLength(2)
+    expect(historicalWidths[0]).toBe(100)
+    expect(historicalWidths[1]).toBeCloseTo(100 / 11, 5)
     expect(html).toContain("≥1")
     expect(html).toContain(a.intervalEdge)
     expect(html).not.toContain(a.unknownVersion)

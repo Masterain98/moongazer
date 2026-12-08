@@ -8,9 +8,11 @@ import { Switch } from "@/components/Switch"
 import type { PoolSummary, WishRecord } from "@/domain/wishes"
 import { text } from "@/i18n"
 import { useRoute } from "@/lib/route"
+import { useAccountStore } from "@/stores/accountStore"
 import { useWishStore, type WishArchiveTarget, wishArchiveTarget } from "@/stores/wishStore"
 import { DeleteWishArchive } from "./DeleteWishArchive"
 import { ExportMenu, ImportButton } from "./ImportExport"
+import { isShownWishArchive } from "./wishAccount"
 
 const t = text.wishes
 const POPOVER_BUTTON = "flex-1 gap-1.5 px-3 font-normal text-[13px]"
@@ -28,10 +30,22 @@ type Props = {
  */
 export function PoolDisplay({ pools, uid, name, records }: Props) {
   const open = useWishStore(s => s.displayOpen)
-  const [target, setTarget] = useState<WishArchiveTarget | null>(null)
+  const [target, setTarget] = useState<{
+    archive: WishArchiveTarget
+    accountToken: number | null
+  } | null>(null)
   const route = useRoute()
-  // WishesPage stays mounted offscreen. Leaving the records view cancels its consent.
-  if (target && (route.page !== "wishes" || (route.param && route.param !== "records")))
+  const accountToken = useAccountStore(s => s.group?.token ?? null)
+  const settledAccount = useAccountStore(
+    s => !s.shown || (s.group?.token ?? null) === s.shownAccount,
+  )
+  // Changing account invalidates the consent even if it still shows the same fallback archive.
+  if (
+    target &&
+    (target.accountToken !== accountToken ||
+      route.page !== "wishes" ||
+      (route.param && route.param !== "records"))
+  )
     setTarget(null)
   const busy = useWishStore(s => s.deletingUid !== null || s.progress !== null)
   const hideEmpty = useWishStore(s => s.hideEmpty)
@@ -96,12 +110,15 @@ export function PoolDisplay({ pools, uid, name, records }: Props) {
             <Button
               variant="danger-soft"
               size="sm"
-              isDisabled={busy}
+              isDisabled={busy || !settledAccount}
               onPress={() => {
-                const selection = wishArchiveTarget(store(), uid)
-                if (!selection) return
-                store().setDisplayOpen(false)
-                setTarget(selection)
+                const wishes = store()
+                const selection = wishArchiveTarget(wishes, uid)
+                const account = useAccountStore.getState()
+                const token = account.group?.token ?? null
+                if (!selection || !isShownWishArchive(account, wishes.wishUids, uid, token)) return
+                wishes.setDisplayOpen(false)
+                setTarget({ archive: selection, accountToken: token })
               }}
               className="self-start gap-1.5 px-2 font-normal text-[13px]"
             >
@@ -111,7 +128,14 @@ export function PoolDisplay({ pools, uid, name, records }: Props) {
           </Popover.Dialog>
         </Popover.Content>
       </Popover>
-      {target && <DeleteWishArchive target={target} name={name} onClose={() => setTarget(null)} />}
+      {target && (
+        <DeleteWishArchive
+          target={target.archive}
+          accountToken={target.accountToken}
+          name={name}
+          onClose={() => setTarget(null)}
+        />
+      )}
     </>
   )
 }

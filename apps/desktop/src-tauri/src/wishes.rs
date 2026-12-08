@@ -268,7 +268,7 @@ pub async fn import_wish_file(
     text: String,
     uids: Vec<u64>,
 ) -> Result<Vec<Imported>, WishFileError> {
-    let _import = storage.begin_wish_import();
+    let _import = storage.begin_wish_import().await;
     let mut results = Vec::new();
     for mut account in parse(&text)? {
         if !uids.contains(&account.uid) {

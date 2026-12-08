@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
   memo,
   type PointerEvent,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -119,38 +120,58 @@ function SequenceRow({
   const name = item?.name ?? t.inProgress
   const [peek, setPeek] = useState<Peek>()
   const plot = useRef<HTMLButtonElement>(null)
+  const keyboardScroll = useRef<{ scroller: Element; left: number } | null>(null)
+  const hide = useCallback(() => {
+    keyboardScroll.current = null
+    setPeek(undefined)
+  }, [])
   const help = useId()
   const tip = useId()
   const showing = peek !== undefined
   useEffect(() => {
     if (!showing) return
-    const hide = () => setPeek(undefined)
+    const scroll = (event: Event) => {
+      const moved = keyboardScroll.current
+      if (!moved || event.target !== moved.scroller || moved.scroller.scrollLeft !== moved.left)
+        return hide()
+      keyboardScroll.current = null
+      const rect = plot.current?.getBoundingClientRect()
+      if (rect)
+        setPeek(
+          current =>
+            current && {
+              index: current.index,
+              x: rect.left + PAD + current.index * step,
+              y: rect.top,
+            },
+        )
+    }
     const outside = (event: globalThis.PointerEvent) => {
       if (event.target instanceof Node && !plot.current?.contains(event.target)) hide()
     }
-    window.addEventListener("scroll", hide, true)
+    window.addEventListener("scroll", scroll, true)
     window.addEventListener("resize", hide)
     window.addEventListener("pointerdown", outside)
     return () => {
-      window.removeEventListener("scroll", hide, true)
+      window.removeEventListener("scroll", scroll, true)
       window.removeEventListener("resize", hide)
       window.removeEventListener("pointerdown", outside)
     }
-  }, [showing])
+  }, [hide, showing, step])
   function show(i: number) {
     const rect = plot.current?.getBoundingClientRect()
     if (rect && i >= 0 && i < length)
       setPeek({ index: i, x: rect.left + PAD + i * step, y: rect.top })
-    else setPeek(undefined)
+    else hide()
   }
   function point(e: PointerEvent<HTMLButtonElement>) {
     const rect = e.currentTarget.getBoundingClientRect()
     const dx = e.clientX - rect.left - PAD
-    if (step === 0 && Math.abs(dx) > PAD) return setPeek(undefined)
+    if (step === 0 && Math.abs(dx) > PAD) return hide()
     show(step ? Math.round(dx / step) : 0)
   }
   function key(e: KeyboardEvent<HTMLButtonElement>) {
-    if (e.key === "Escape") return setPeek(undefined)
+    if (e.key === "Escape") return hide()
     const index = peek?.index ?? 0
     const next =
       e.key === "ArrowLeft"
@@ -166,8 +187,14 @@ function SequenceRow({
     e.preventDefault()
     const scroller = plot.current?.closest(".wish-seq-scroll")
     const x = PAD + step * next
-    if (scroller && (x < scroller.scrollLeft || x > scroller.scrollLeft + scroller.clientWidth))
-      scroller.scrollLeft = Math.max(0, x - scroller.clientWidth / 2)
+    if (scroller && (x < scroller.scrollLeft || x > scroller.scrollLeft + scroller.clientWidth)) {
+      const before = scroller.scrollLeft
+      scroller.scrollTo({ left: Math.max(0, x - scroller.clientWidth / 2), behavior: "instant" })
+      // The scroll event follows the key handler. Only the resulting position
+      // on this viewport belongs to keyboard navigation; dismiss on other scrolls.
+      if (scroller.scrollLeft !== before)
+        keyboardScroll.current = { scroller, left: scroller.scrollLeft }
+    }
     show(next)
   }
   const active = peek && pulls[start + peek.index]
@@ -200,7 +227,7 @@ function SequenceRow({
           aria-label={`${name} · ${text.wishes.calc.pulls(length)}`}
           aria-describedby={showing ? `${help} ${tip}` : help}
           onFocus={() => show(0)}
-          onBlur={() => setPeek(undefined)}
+          onBlur={hide}
           onKeyDown={key}
           onClick={e => {
             if (!e.detail) show(peek?.index ?? 0)
@@ -212,7 +239,7 @@ function SequenceRow({
             if (e.pointerType !== "mouse") point(e)
           }}
           onPointerLeave={e => {
-            if (e.pointerType === "mouse") setPeek(undefined)
+            if (e.pointerType === "mouse") hide()
           }}
         >
           <Marks pulls={pulls} start={start} end={end} width={width} step={step} />
