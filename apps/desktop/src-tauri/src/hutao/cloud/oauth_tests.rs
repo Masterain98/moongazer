@@ -86,7 +86,20 @@ fn simultaneous_refreshes_only_rotate_once_and_preserve_subject() {
 
 #[test]
 fn ambiguous_rotation_requires_reauthorization_but_definite_429_keeps_the_grant() {
-    for error in [RestoreError::SessionExpired, RestoreError::RateLimited] {
+    for (error, expected, retains) in [
+        (TokenFailure::Uncertain, RestoreError::SessionExpired, false),
+        (
+            TokenFailure::ServiceUnavailable,
+            RestoreError::SessionExpired,
+            false,
+        ),
+        (TokenFailure::RateLimited, RestoreError::RateLimited, true),
+        (
+            TokenFailure::BeforeSend,
+            RestoreError::ServiceUnavailable,
+            true,
+        ),
+    ] {
         let store = expired();
         let gate = TokenGate::default();
         let result = tauri::async_runtime::block_on(gate.scoped_access_with(
@@ -97,27 +110,66 @@ fn ambiguous_rotation_requires_reauthorization_but_definite_429_keeps_the_grant(
             async |body, retry| {
                 assert!(body.ends_with("refresh_token=r1"));
                 assert!(store.load().unwrap().is_none());
-                if error == RestoreError::RateLimited {
+                if matches!(error, TokenFailure::RateLimited) {
                     *retry = Instant::now().checked_add(Duration::from_secs(60));
                 }
                 Err(error)
             },
         ));
-        assert_eq!(result.unwrap_err(), error);
+        assert_eq!(result.unwrap_err(), expected);
         let saved = store.load().unwrap();
-        assert_eq!(saved.is_some(), error == RestoreError::RateLimited);
+        assert_eq!(saved.is_some(), retains);
         if let Some(grant) = saved {
             assert_eq!(grant.refresh, "r1");
-            assert!(grant.retry_after_ms > now_ms());
-            // Even a fresh process must not replay a rotation before Retry-After.
-            let retry = tauri::async_runtime::block_on(TokenGate::default().scoped_access_with(
-                "k",
-                "identity",
-                None,
-                &*store,
-                async |_, _| panic!("retried before Retry-After"),
-            ));
-            assert_eq!(retry.unwrap_err(), RestoreError::RateLimited);
+            if expected == RestoreError::RateLimited {
+                assert!(grant.retry_after_ms > now_ms());
+                // Even a fresh process must not replay a rotation before Retry-After.
+                let retry =
+                    tauri::async_runtime::block_on(TokenGate::default().scoped_access_with(
+                        "k",
+                        "identity",
+                        None,
+                        &*store,
+                        async |_, _| panic!("retried before Retry-After"),
+                    ));
+                assert_eq!(retry.unwrap_err(), RestoreError::RateLimited);
+            }
         }
     }
+}
+
+#[test]
+fn omitted_scope_preserves_requested_or_existing_permissions_but_explicit_scope_wins() {
+    let reply =
+        r#"{"access_token":"new","refresh_token":"r2","token_type":"Bearer","expires_in":600}"#;
+    let fresh =
+        Grant::from_tokens("k".into(), serde_json::from_str(reply).unwrap(), SCOPES).unwrap();
+    assert!(fresh.allows("identity"));
+    let store = expired();
+    {
+        let mut saved = store.load().unwrap().unwrap();
+        saved.scope = "gacha.read".into();
+        store.save(&saved).unwrap();
+    }
+    let gate = TokenGate::default();
+    let rotated = tauri::async_runtime::block_on(gate.scoped_access_with(
+        "k",
+        "gacha.read",
+        Some("old"),
+        &*store,
+        async |_, _| Ok(serde_json::from_str(reply).unwrap()),
+    ))
+    .unwrap();
+    assert_eq!(rotated, "new");
+    let new = store.load().unwrap().unwrap();
+    assert!(new.allows("gacha.read"));
+    assert!(!new.allows("identity"));
+
+    let explicit = r#"{"access_token":"a","refresh_token":"r","token_type":"Bearer","expires_in":600,"scope":""}"#;
+    assert!(
+        !Grant::from_tokens("k".into(), serde_json::from_str(explicit).unwrap(), SCOPES)
+            .unwrap()
+            .allows("gacha.read")
+    );
+    assert!(serde_json::from_str::<Tokens>(&explicit.replace(r#""""#, "null")).is_err());
 }

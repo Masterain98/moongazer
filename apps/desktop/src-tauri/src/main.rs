@@ -34,6 +34,7 @@ use anyhow::Context;
 use tauri::window::Color;
 use tauri::{Manager, Theme};
 use tauri_plugin_decorum::WebviewWindowExt;
+use tauri_plugin_dialog::DialogExt;
 
 /// `--background` of the dark theme in index.css.
 const DARK_BACKGROUND: Color = Color(0x14, 0x1c, 0x30, 0xff);
@@ -141,7 +142,15 @@ fn main() {
                 window.set_background_color(Some(DARK_BACKGROUND))?;
             }
             window.show()?;
-            protocol::dispatch(app.handle(), std::env::args_os());
+            if protocol::dispatch(app.handle(), std::env::args_os()) {
+                // An authorization in a process that already exited has no verifier.
+                // Show only static text; never persist or forward the callback.
+                let labels = text::text();
+                app.dialog()
+                    .message(labels.hutao_restart_login)
+                    .title(labels.app_name)
+                    .show(|_| {});
+            }
             background::tray(app.handle())?;
             background::on_notification_click(app.handle())?;
             app.manage(capture::service::AutoSync::spawn(

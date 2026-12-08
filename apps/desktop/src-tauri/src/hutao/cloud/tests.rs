@@ -75,12 +75,75 @@ fn denying_or_canceling_ends_only_its_own_attempt() {
         id: ticket.clone(),
         phase: AttemptPhase::LoggingIn(Some(pending)),
     });
-    *restore.lock().unwrap() = Some(Attempt {
-        id: Arc::from("sameId"),
-        phase: AttemptPhase::LoggingIn(None),
-    });
+    restore.cancel("different").unwrap();
+    assert!(matching(&mut restore.lock().unwrap(), &ticket).is_ok());
+    restore.cancel("sameId").unwrap();
     assert!(matching(&mut restore.lock().unwrap(), &ticket).is_err());
     assert!(tauri::async_runtime::block_on(login.receiver).is_err());
+}
+
+#[test]
+fn failed_or_canceled_account_switch_keeps_saved_account() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    fn candidate() -> LoginResult {
+        let grant = serde_json::from_value(json!({
+            "key":"new-account", "subject":"new-subject", "access":"test-access",
+            "refresh":"test-refresh", "expires_ms":600_000, "scope":"gacha.read",
+        }))
+        .unwrap();
+        LoginResult {
+            passport: Passport {
+                client: Client::new(),
+                key: "new-account".into(),
+            },
+            entries: vec![BackupEntry {
+                uid: 100_000_003,
+                item_count: 1,
+            }],
+            grant: Some(grant),
+        }
+    }
+    let state = RestoreState::default();
+    let save = std::cell::RefCell::new("old-account".to_owned());
+    let record_save = |grant: &oauth::Grant| {
+        *save.borrow_mut() = grant.key.clone();
+        Ok(())
+    };
+    for case in ["failed", "canceled", "complete"] {
+        let ticket = Arc::<str>::from(case);
+        *state.lock().unwrap() = Some(Attempt {
+            id: ticket.clone(),
+            phase: AttemptPhase::LoggingIn(None),
+        });
+        match case {
+            "failed" => {
+                let error = state
+                    .finish_login(&ticket, Err(RestoreError::ServiceUnavailable), record_save)
+                    .err();
+                assert_eq!(error, Some(RestoreError::ServiceUnavailable));
+                assert_eq!(&*save.borrow(), "old-account");
+            }
+            "canceled" => {
+                state.cancel(case).unwrap();
+                let error = state
+                    .finish_login(&ticket, Ok(candidate()), record_save)
+                    .err();
+                assert_eq!(error, Some(RestoreError::Canceled));
+                assert_eq!(&*save.borrow(), "old-account");
+            }
+            _ => {
+                assert_eq!(
+                    state
+                        .finish_login(&ticket, Ok(candidate()), record_save)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(&*save.borrow(), "new-account");
+                assert_eq!(state.passport(case).unwrap().key, "new-account");
+            }
+        }
+    }
 }
 
 #[test]

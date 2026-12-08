@@ -84,7 +84,7 @@ export function HutaoCloudRestore() {
       if (kind === "insufficientScope" || kind === "sessionExpired") {
         setStep({ kind: "login", forceLogin: true })
       }
-      setError(t.errors[kind] ?? text.hutao.failed)
+      setError(kind)
     } finally {
       if (attempt.current === id) setBusy(false)
     }
@@ -113,7 +113,7 @@ export function HutaoCloudRestore() {
       ) {
         leave({ kind: "login", forceLogin: kind !== "invalidSelection" })
       }
-      setError(t.errors[kind] ?? text.hutao.failed)
+      setError(kind)
     } finally {
       if (attempt.current === id) setBusy(false)
     }
@@ -148,6 +148,11 @@ export function HutaoCloudRestore() {
             >
               {view?.kind === "result" ? text.hutao.close : text.hutao.cancel}
             </Button>
+            {view?.kind === "login" && !view.forceLogin && error === "credentialStore" && !busy && (
+              <Button variant="secondary" onPress={() => void login(true)}>
+                {t.reauthorize}
+              </Button>
+            )}
             {view?.kind === "login" && (
               <Button onPress={() => void login(view.forceLogin)} isDisabled={busy}>
                 {t.login}
@@ -164,7 +169,7 @@ export function HutaoCloudRestore() {
         {busy && <HutaoBusy label={view?.kind === "login" ? t.loggingIn : t.restoring} />}
         {error && (
           <p role="alert" className="text-(--err)">
-            {error}
+            {t.errors[error] ?? text.hutao.failed}
           </p>
         )}
         {view?.kind === "login" && !busy && <p className="text-muted">{t.browserHelp}</p>}

@@ -126,6 +126,7 @@ export const hutao: Text["hutao"] = {
     loggingIn: "Checking your account. If a browser opens, approve access and return to Moongazer.",
     choose: "Select the Genshin Impact UIDs to restore",
     empty: "This Hutao Passport account has no wish backups to restore.",
+    reauthorize: "Authorize again in browser",
     switchAccount: "Switch account",
     restore: "Restore selected backups",
     restoring: "Downloading and restoring wish history…",
@@ -137,6 +138,8 @@ export const hutao: Text["hutao"] = {
       insufficientScope:
         "Access to read wish backups was not granted. Sign in again to grant access.",
       rateLimited: "Too many requests. Wait before trying again.",
+      protocolConflict:
+        "This copy cannot receive sign-in callbacks. Start sign-in from the registered Moongazer copy, or reinstall it.",
       credentialStore:
         "Could not access the system credential store. Check your Windows sign-in and try again.",
       sessionExpired: "The Hutao Passport session expired. Sign in again.",

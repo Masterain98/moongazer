@@ -30,6 +30,7 @@ pub enum RestoreError {
     InsufficientScope,
     RateLimited,
     CredentialStore,
+    ProtocolConflict,
     SessionExpired,
     ServiceUnavailable,
     InvalidSelection,
@@ -59,6 +60,17 @@ enum AttemptPhase {
 struct Passport {
     client: Client,
     key: String,
+}
+
+struct LoginResult {
+    passport: Passport,
+    entries: Vec<BackupEntry>,
+    grant: Option<oauth::Grant>,
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    sub: String,
 }
 
 #[derive(Deserialize)]
@@ -112,19 +124,11 @@ pub async fn login_hutao_restore(
 ) -> Result<Vec<BackupEntry>, RestoreError> {
     let ticket = state.claim(&attempt)?;
     let result = login(&app, &state, &ticket, force_login).await;
-    // An older/canceled login cannot replace a newer one, even if attempt IDs are reused.
-    let mut current = state.lock()?;
-    let attempt = matching(&mut current, &ticket)?;
-    match result {
-        Ok((passport, entries)) => {
-            attempt.phase = AttemptPhase::Active(Arc::new(passport));
-            Ok(entries)
-        }
-        Err(error) => {
-            *current = None;
-            Err(error)
-        }
-    }
+    // Serialize publication against refresh, then atomically check the attempt and publish the grant.
+    state
+        .gate
+        .finish(|| state.finish_login(&ticket, result, vault::save))
+        .await
 }
 
 async fn login(
@@ -132,7 +136,7 @@ async fn login(
     state: &RestoreState,
     ticket: &Arc<str>,
     force_login: bool,
-) -> Result<(Passport, Vec<BackupEntry>), RestoreError> {
+) -> Result<LoginResult, RestoreError> {
     vault::initialize(&app.config().identifier)?;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = Client::builder()
@@ -150,13 +154,25 @@ async fn login(
             key,
         };
         match old.entries(state).await {
-            Ok(entries) => return Ok((old, entries)),
+            Ok(entries) => {
+                return Ok(LoginResult {
+                    passport: old,
+                    entries,
+                    grant: None,
+                });
+            }
             Err(RestoreError::SessionExpired | RestoreError::InsufficientScope) => {}
             Err(e) => return Err(e),
         }
     }
 
-    crate::protocol::ensure_registered().map_err(|_| RestoreError::ServiceUnavailable)?;
+    crate::protocol::ensure_registered().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            RestoreError::ProtocolConflict
+        } else {
+            RestoreError::ServiceUnavailable
+        }
+    })?;
     let (pending, flow) = oauth::start()?;
     {
         let mut current = state.lock()?;
@@ -167,17 +183,32 @@ async fn login(
             .open_url(flow.url.as_str(), None::<&str>)
             .map_err(|_| RestoreError::ServiceUnavailable)?;
     }
-    let key = state
-        .gate
-        .exchange(&client, flow, |grant| {
-            let mut current = state.lock()?;
-            matching(&mut current, ticket)?;
-            vault::save(grant)
-        })
-        .await?;
-    let passport = Passport { client, key };
-    let entries = passport.entries(state).await?;
-    Ok((passport, entries))
+    let mut grant = state.gate.exchange(&client, flow).await?;
+    {
+        let mut current = state.lock()?;
+        matching(&mut current, ticket)?;
+    }
+    // A newly authorized account isn't saved until its identity and list are validated.
+    match provisional_get(&client, &grant, "identity", "me").await {
+        Ok(bytes) => {
+            let me: Identity =
+                serde_json::from_slice(&bytes).map_err(|_| RestoreError::InvalidBackup)?;
+            grant.accept_subject(me.sub)?;
+        }
+        Err(RestoreError::InsufficientScope) => {}
+        Err(error) => return Err(error),
+    }
+    let entries =
+        decode_entries(&provisional_get(&client, &grant, "gacha.read", "gacha/entries").await?)?;
+    let passport = Passport {
+        client,
+        key: grant.key.clone(),
+    };
+    Ok(LoginResult {
+        passport,
+        entries,
+        grant: Some(grant),
+    })
 }
 
 pub(crate) fn handle_callback(app: &AppHandle, raw: &str) {
@@ -197,6 +228,40 @@ fn matching<'a>(
 }
 
 impl RestoreState {
+    fn finish_login(
+        &self,
+        ticket: &Arc<str>,
+        result: Result<LoginResult, RestoreError>,
+        save: impl FnOnce(&oauth::Grant) -> Result<(), RestoreError>,
+    ) -> Result<Vec<BackupEntry>, RestoreError> {
+        let mut current = self.lock()?;
+        // A canceled or older attempt may not replace the saved account.
+        let attempt = matching(&mut current, ticket)?;
+        match result.and_then(|login| {
+            if let Some(grant) = &login.grant {
+                save(grant)?;
+            }
+            Ok(login)
+        }) {
+            Ok(login) => {
+                attempt.phase = AttemptPhase::Active(Arc::new(login.passport));
+                Ok(login.entries)
+            }
+            Err(error) => {
+                *current = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn cancel(&self, id: &str) -> Result<(), RestoreError> {
+        let mut current = self.lock()?;
+        if current.as_ref().is_some_and(|a| &*a.id == id) {
+            *current = None;
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Option<Attempt>>, RestoreError> {
         self.current.lock().map_err(|_| RestoreError::Canceled)
     }
@@ -264,11 +329,7 @@ pub async fn cancel_hutao_restore(
     state: State<'_, RestoreState>,
     attempt: String,
 ) -> Result<(), RestoreError> {
-    let mut current = state.lock()?;
-    if current.as_ref().is_some_and(|a| *a.id == attempt) {
-        *current = None;
-    }
-    Ok(())
+    state.cancel(&attempt)
 }
 
 #[tauri::command]
@@ -341,35 +402,17 @@ impl Passport {
                 .gate
                 .scoped_access(&self.client, &self.key, scope, rejected.as_deref())
                 .await?;
-            let response = self
-                .client
-                .get(url.clone())
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|_| RestoreError::ServiceUnavailable)?;
-            match response.status() {
-                StatusCode::UNAUTHORIZED if rejected.is_none() => {
-                    rejected = Some(token);
-                }
-                StatusCode::UNAUTHORIZED => return Err(RestoreError::SessionExpired),
-                StatusCode::FORBIDDEN => return Err(RestoreError::InsufficientScope),
-                StatusCode::NOT_FOUND => return Err(RestoreError::InvalidSelection),
-                StatusCode::TOO_MANY_REQUESTS => return Err(RestoreError::RateLimited),
-                status if status.is_success() => {
-                    return bounded(response, MAX_RESPONSE_BYTES).await;
-                }
-                _ => return Err(RestoreError::ServiceUnavailable),
+            let response = send_get(&self.client, url.clone(), &token).await?;
+            if response.status() == StatusCode::UNAUTHORIZED && rejected.is_none() {
+                rejected = Some(token);
+            } else {
+                return read_get(response).await;
             }
         }
         Err(RestoreError::SessionExpired)
     }
 
     async fn entries(&self, state: &RestoreState) -> Result<Vec<BackupEntry>, RestoreError> {
-        #[derive(Deserialize)]
-        struct Identity {
-            sub: String,
-        }
         // The identity scope is optional. When granted, bind this credential to the stable subject.
         match self.get(state, "identity", endpoint("me")?).await {
             Ok(bytes) => {
@@ -383,19 +426,7 @@ impl Passport {
         let bytes = self
             .get(state, "gacha.read", endpoint("gacha/entries")?)
             .await?;
-        let entries: Vec<CloudEntry> =
-            serde_json::from_slice(&bytes).map_err(|_| RestoreError::InvalidBackup)?;
-        entries
-            .into_iter()
-            .filter(|e| !e.excluded)
-            .map(|e| {
-                let uid = parse_uid(&e.uid).ok_or(RestoreError::InvalidBackup)?;
-                Ok(BackupEntry {
-                    uid,
-                    item_count: e.item_count,
-                })
-            })
-            .collect()
+        decode_entries(&bytes)
     }
 
     async fn retrieve(
@@ -429,6 +460,52 @@ impl Passport {
         }
         Ok(rows)
     }
+}
+
+async fn send_get(client: &Client, url: Url, bearer: &str) -> Result<Response, RestoreError> {
+    client
+        .get(url)
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .map_err(|_| RestoreError::ServiceUnavailable)
+}
+
+async fn read_get(response: Response) -> Result<Vec<u8>, RestoreError> {
+    match response.status() {
+        StatusCode::UNAUTHORIZED => Err(RestoreError::SessionExpired),
+        StatusCode::FORBIDDEN => Err(RestoreError::InsufficientScope),
+        StatusCode::NOT_FOUND => Err(RestoreError::InvalidSelection),
+        StatusCode::TOO_MANY_REQUESTS => Err(RestoreError::RateLimited),
+        status if status.is_success() => bounded(response, MAX_RESPONSE_BYTES).await,
+        _ => Err(RestoreError::ServiceUnavailable),
+    }
+}
+
+async fn provisional_get(
+    client: &Client,
+    grant: &oauth::Grant,
+    scope: &str,
+    relative: &str,
+) -> Result<Vec<u8>, RestoreError> {
+    // Provisional grants are fresh. If rejected, don't refresh or alter the saved account.
+    read_get(send_get(client, endpoint(relative)?, grant.bearer(scope)?).await?).await
+}
+
+fn decode_entries(bytes: &[u8]) -> Result<Vec<BackupEntry>, RestoreError> {
+    let entries: Vec<CloudEntry> =
+        serde_json::from_slice(bytes).map_err(|_| RestoreError::InvalidBackup)?;
+    entries
+        .into_iter()
+        .filter(|entry| !entry.excluded)
+        .map(|entry| {
+            let uid = parse_uid(&entry.uid).ok_or(RestoreError::InvalidBackup)?;
+            Ok(BackupEntry {
+                uid,
+                item_count: entry.item_count,
+            })
+        })
+        .collect()
 }
 
 fn endpoint(relative: &str) -> Result<Url, RestoreError> {

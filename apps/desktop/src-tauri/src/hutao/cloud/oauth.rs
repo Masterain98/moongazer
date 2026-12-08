@@ -125,11 +125,22 @@ struct Tokens {
     refresh_token: String,
     token_type: String,
     expires_in: u32,
-    scope: String,
+    #[serde(default, deserialize_with = "present_scope")]
+    scope: Option<String>,
+}
+
+fn present_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl Grant {
-    fn from_tokens(key: String, reply: Tokens) -> Result<Self, RestoreError> {
+    fn from_tokens(
+        key: String,
+        reply: Tokens,
+        unchanged_scope: &str,
+    ) -> Result<Self, RestoreError> {
         if !reply.token_type.eq_ignore_ascii_case("Bearer")
             || reply.expires_in == 0
             || reply.access_token.is_empty()
@@ -144,12 +155,35 @@ impl Grant {
             access: reply.access_token,
             refresh: reply.refresh_token,
             expires_ms: now_ms().saturating_add(i64::from(reply.expires_in.min(600)) * 1000),
-            scope: reply.scope,
+            // OAuth may omit an unchanged scope. An explicit narrower scope remains authoritative.
+            scope: reply.scope.unwrap_or_else(|| unchanged_scope.to_owned()),
         })
     }
 
     fn allows(&self, scope: &str) -> bool {
         self.scope.split_ascii_whitespace().any(|s| s == scope)
+    }
+
+    pub(super) fn bearer(&self, scope: &str) -> Result<&str, RestoreError> {
+        if self.allows(scope) {
+            Ok(&self.access)
+        } else {
+            Err(RestoreError::InsufficientScope)
+        }
+    }
+
+    pub(super) fn accept_subject(&mut self, subject: String) -> Result<bool, RestoreError> {
+        if subject.is_empty()
+            || subject.len() > 256
+            || self.subject.as_ref().is_some_and(|s| s != &subject)
+        {
+            return Err(RestoreError::SessionExpired);
+        }
+        if self.subject.is_some() {
+            return Ok(false);
+        }
+        self.subject = Some(subject);
+        Ok(true)
     }
 }
 
@@ -172,12 +206,30 @@ fn cooldown(deadline: Option<Instant>) -> Result<(), RestoreError> {
 
 const TOKEN_ENDPOINT: &str = "https://homa.snapgenshin.cn/api/desktop-auth/token";
 
+enum TokenFailure {
+    BeforeSend,
+    RateLimited,
+    Uncertain,
+    Rejected,
+    ServiceUnavailable,
+}
+
+impl From<TokenFailure> for RestoreError {
+    fn from(error: TokenFailure) -> Self {
+        match error {
+            TokenFailure::BeforeSend | TokenFailure::ServiceUnavailable => Self::ServiceUnavailable,
+            TokenFailure::RateLimited => Self::RateLimited,
+            TokenFailure::Uncertain | TokenFailure::Rejected => Self::SessionExpired,
+        }
+    }
+}
+
 async fn token(
     client: &Client,
     body: String,
     retry_at: &mut Option<Instant>,
-) -> Result<Tokens, RestoreError> {
-    cooldown(*retry_at)?;
+) -> Result<Tokens, TokenFailure> {
+    cooldown(*retry_at).map_err(|_| TokenFailure::RateLimited)?;
     // No automatic HTTP retries or redirects: a timeout can mean the grant was consumed.
     let response = client
         .post(TOKEN_ENDPOINT)
@@ -185,7 +237,13 @@ async fn token(
         .body(body)
         .send()
         .await
-        .map_err(|_| RestoreError::SessionExpired)?;
+        .map_err(|error| {
+            if error.is_connect() {
+                TokenFailure::BeforeSend
+            } else {
+                TokenFailure::Uncertain
+            }
+        })?;
     match response.status() {
         StatusCode::TOO_MANY_REQUESTS => {
             let seconds = response
@@ -195,16 +253,16 @@ async fn token(
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(60);
             *retry_at = Instant::now().checked_add(Duration::from_secs(u64::from(seconds)));
-            Err(RestoreError::RateLimited)
+            Err(TokenFailure::RateLimited)
         }
         status if status.is_success() => {
             let bytes = bounded(response, TOKEN_LIMIT)
                 .await
-                .map_err(|_| RestoreError::SessionExpired)?;
-            serde_json::from_slice(&bytes).map_err(|_| RestoreError::SessionExpired)
+                .map_err(|_| TokenFailure::Uncertain)?;
+            serde_json::from_slice(&bytes).map_err(|_| TokenFailure::Uncertain)
         }
-        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => Err(RestoreError::SessionExpired),
-        _ => Err(RestoreError::ServiceUnavailable),
+        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => Err(TokenFailure::Rejected),
+        _ => Err(TokenFailure::ServiceUnavailable),
     }
 }
 
@@ -242,26 +300,29 @@ impl TokenGate {
         let mut grant = vault::load()?
             .filter(|g| g.key == key)
             .ok_or(RestoreError::SessionExpired)?;
-        if subject.is_empty()
-            || subject.len() > 256
-            || grant.subject.as_ref().is_some_and(|s| s != &subject)
-        {
-            vault::remove()?;
-            return Err(RestoreError::SessionExpired);
+        match grant.accept_subject(subject) {
+            Ok(true) => vault::save(&grant),
+            Ok(false) => Ok(()),
+            Err(error) => {
+                vault::remove()?;
+                Err(error)
+            }
         }
-        if grant.subject.is_none() {
-            grant.subject = Some(subject);
-            vault::save(&grant)?;
-        }
-        Ok(())
+    }
+
+    pub(super) async fn finish<T>(
+        &self,
+        finish: impl FnOnce() -> Result<T, RestoreError>,
+    ) -> Result<T, RestoreError> {
+        let _guard = self.0.lock().await;
+        finish()
     }
 
     pub(super) async fn exchange(
         &self,
         client: &Client,
         flow: BrowserLogin,
-        install: impl FnOnce(&Grant) -> Result<(), RestoreError>,
-    ) -> Result<String, RestoreError> {
+    ) -> Result<Grant, RestoreError> {
         let code = tokio::time::timeout(Duration::from_secs(600), flow.receiver)
             .await
             .map_err(|_| RestoreError::Canceled)?
@@ -275,13 +336,11 @@ impl TokenGate {
             ("code_verifier", &flow.verifier),
         ]);
         let reply = token(client, body, &mut guard).await?;
-        let grant = Grant::from_tokens(random_value()?, reply)?;
+        let grant = Grant::from_tokens(random_value()?, reply, SCOPES)?;
         if !grant.allows("gacha.read") {
             return Err(RestoreError::InsufficientScope);
         }
-        let key = grant.key.clone();
-        install(&grant)?;
-        Ok(key)
+        Ok(grant)
     }
 
     pub(super) async fn scoped_access(
@@ -303,7 +362,7 @@ impl TokenGate {
         scope: &str,
         rejected: Option<&str>,
         store: &impl CredentialStore,
-        exchange: impl AsyncFnOnce(String, &mut Option<Instant>) -> Result<Tokens, RestoreError>,
+        exchange: impl AsyncFnOnce(String, &mut Option<Instant>) -> Result<Tokens, TokenFailure>,
     ) -> Result<String, RestoreError> {
         // Serializes read/consume/replace across all requests, including simultaneous 401s.
         let mut guard = self.0.lock().await;
@@ -330,8 +389,13 @@ impl TokenGate {
             store.remove()?;
             let reply = match exchange(body, &mut guard).await {
                 Ok(reply) => reply,
-                Err(RestoreError::RateLimited) => {
-                    // A definitive 429 did not consume it. Honor the process-wide Retry-After gate.
+                Err(TokenFailure::BeforeSend) => {
+                    // A connection could not be established; no refresh was submitted.
+                    store.save(&grant)?;
+                    return Err(RestoreError::ServiceUnavailable);
+                }
+                Err(TokenFailure::RateLimited) => {
+                    // The endpoint rejects 429 before rotation. Honor Retry-After.
                     let remaining_ms = guard.as_ref().map_or(0, |t| {
                         t.saturating_duration_since(Instant::now()).as_millis()
                     });
@@ -340,10 +404,12 @@ impl TokenGate {
                     store.save(&grant)?;
                     return Err(RestoreError::RateLimited);
                 }
+                // A response can be lost after a successful rotation, including behind a proxy
+                // returning 5xx. Do not restore a token the server might already have consumed.
                 Err(_) => return Err(RestoreError::SessionExpired),
             };
             let subject = grant.subject.take();
-            grant = Grant::from_tokens(grant.key, reply)?;
+            grant = Grant::from_tokens(grant.key, reply, &grant.scope)?;
             grant.subject = subject;
             store.save(&grant)?;
             if !grant.allows(scope) {
