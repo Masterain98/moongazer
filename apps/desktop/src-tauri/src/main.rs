@@ -14,6 +14,7 @@ mod logging;
 mod notices;
 mod planner;
 mod portable;
+mod protocol;
 mod reminders;
 mod snapshots;
 mod tasks;
@@ -100,8 +101,9 @@ fn main() {
     };
 
     let result = tauri::Builder::default()
-        // First, so a second launch only shows the running app and goes away.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        // First, so subsequent launches deliver their callback to the existing app.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            protocol::dispatch(app, args);
             background::show_main(app);
         }))
         .plugin(tauri_plugin_decorum::init())
@@ -109,6 +111,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(protocol::restart_env(tauri::Env::default()))
         .manage(mode)
         .manage(hutao::ImportState::default())
         .manage(hutao::cloud::RestoreState::default())
@@ -138,6 +141,7 @@ fn main() {
                 window.set_background_color(Some(DARK_BACKGROUND))?;
             }
             window.show()?;
+            protocol::dispatch(app.handle(), std::env::args_os());
             background::tray(app.handle())?;
             background::on_notification_click(app.handle())?;
             app.manage(capture::service::AutoSync::spawn(

@@ -61,3 +61,30 @@ LangString ^Name 2052 "望月"
     ExecShellWait "runas" "$INSTDIR\${MAINBINARYNAME}.exe" "--unauthorize ${BUNDLEID}" SW_HIDE
   ${EndIf}
 !macroend
+
+; Register the callback per user, not as an administrator. The fixed argument
+; and the independently quoted executable/URL keep protocol launches separate
+; from other CLI modes. Do not displace an unrelated handler.
+!define MOONGAZER_PROTOCOL_KEY "Software\Classes\moongazer"
+!define MOONGAZER_PROTOCOL_COMMAND '"$INSTDIR\${MAINBINARYNAME}.exe" --oauth-callback "%1"'
+
+!macro NSIS_HOOK_POSTINSTALL
+  ClearErrors
+  ReadRegStr $R8 HKCR "moongazer\shell\open\command" ""
+  ${If} ${Errors}
+  ${OrIf} $R8 == '${MOONGAZER_PROTOCOL_COMMAND}'
+    WriteRegStr HKCU "${MOONGAZER_PROTOCOL_KEY}" "" "URL:Moongazer Protocol"
+    WriteRegStr HKCU "${MOONGAZER_PROTOCOL_KEY}\shell\open\command" "" '${MOONGAZER_PROTOCOL_COMMAND}'
+    WriteRegStr HKCU "${MOONGAZER_PROTOCOL_KEY}" "URL Protocol" ""
+  ${EndIf}
+  ClearErrors
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    ReadRegStr $R8 HKCU "${MOONGAZER_PROTOCOL_KEY}\shell\open\command" ""
+    ${If} $R8 == '${MOONGAZER_PROTOCOL_COMMAND}'
+      DeleteRegKey HKCU "${MOONGAZER_PROTOCOL_KEY}"
+    ${EndIf}
+  ${EndIf}
+!macroend
