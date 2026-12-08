@@ -7,7 +7,7 @@
 //! `app-data`.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use account::{Export, Keys, ParseError};
@@ -23,6 +23,8 @@ pub struct Storage {
     dir: PathBuf,
     db: Mutex<Result<Db, String>>,
     live: Mutex<Option<Live>>,
+    // Importers can parse in parallel, but a delete must not race an import already in flight.
+    wish_imports: RwLock<()>,
 }
 
 /// The export auto sync holds now, which its newest batch led to: the page
@@ -43,6 +45,7 @@ impl Storage {
             dir,
             db: Mutex::new(db),
             live: Mutex::new(None),
+            wish_imports: RwLock::default(),
         };
         storage.forget_old_causes();
         storage
@@ -247,6 +250,28 @@ pub async fn delete_account(
 }
 
 impl Storage {
+    /// Hold from the start of a local wish import through its last write.
+    pub fn begin_wish_import(&self) -> RwLockReadGuard<'_, ()> {
+        self.wish_imports.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// None when a previously started import may still write. Never wait and then
+    /// delete what its user just imported under an earlier confirmation.
+    pub fn delete_wish_archive(
+        &self,
+        uid: u64,
+        ordinary: &[u64],
+        ugc: &[u64],
+    ) -> Result<Option<bool>, SnapshotError> {
+        let _guard = match self.wish_imports.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+        };
+        self.with_db(|db| db.delete_wish_archive(uid, ordinary, ugc))
+            .map(Some)
+    }
+
     /// Runs `f` on the database.
     pub fn with_db<T>(
         &self,
@@ -550,6 +575,23 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_wish_archive_refuses_a_local_import_still_being_prepared() {
+        let storage = Storage {
+            dir: PathBuf::new(),
+            db: Mutex::new(Ok(Db::open_in_memory().unwrap())),
+            live: Mutex::new(None),
+            wish_imports: RwLock::default(),
+        };
+        let import = storage.begin_wish_import();
+        assert_eq!(storage.delete_wish_archive(1, &[1], &[]).unwrap(), None);
+        drop(import);
+        assert_eq!(
+            storage.delete_wish_archive(1, &[1], &[]).unwrap(),
+            Some(false)
+        );
+    }
 
     #[test]
     fn a_search_keyword_stays_inside_the_query() {

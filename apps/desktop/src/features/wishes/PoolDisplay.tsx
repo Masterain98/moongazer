@@ -2,11 +2,14 @@
 // Copyright (c) 2026 Capybara_sea
 
 import { Button, Popover } from "@heroui/react"
-import { SlidersHorizontal } from "lucide-react"
+import { SlidersHorizontal, Trash2 } from "lucide-react"
+import { useState } from "react"
 import { Switch } from "@/components/Switch"
 import type { PoolSummary, WishRecord } from "@/domain/wishes"
 import { text } from "@/i18n"
-import { useWishStore } from "@/stores/wishStore"
+import { useRoute } from "@/lib/route"
+import { useWishStore, type WishArchiveTarget, wishArchiveTarget } from "@/stores/wishStore"
+import { DeleteWishArchive } from "./DeleteWishArchive"
 import { ExportMenu, ImportButton } from "./ImportExport"
 
 const t = text.wishes
@@ -25,6 +28,12 @@ type Props = {
  */
 export function PoolDisplay({ pools, uid, name, records }: Props) {
   const open = useWishStore(s => s.displayOpen)
+  const [target, setTarget] = useState<WishArchiveTarget | null>(null)
+  const route = useRoute()
+  // WishesPage stays mounted offscreen. Leaving the records view cancels its consent.
+  if (target && (route.page !== "wishes" || (route.param && route.param !== "records")))
+    setTarget(null)
+  const busy = useWishStore(s => s.deletingUid !== null || s.progress !== null)
   const hideEmpty = useWishStore(s => s.hideEmpty)
   const hideNovice = useWishStore(s => s.hideNovice)
   const store = useWishStore.getState
@@ -44,41 +53,65 @@ export function PoolDisplay({ pools, uid, name, records }: Props) {
     },
   ]
   return (
-    <Popover isOpen={open} onOpenChange={store().setDisplayOpen}>
-      <Button isIconOnly variant="secondary" aria-label={t.display.button}>
-        <SlidersHorizontal aria-hidden size={16} />
-      </Button>
-      <Popover.Content
-        placement="bottom end"
-        offset={6}
-        className="pop w-[300px] max-w-[calc(100vw-32px)]"
-      >
-        <Popover.Dialog aria-label={t.display.title} className="pop-pad text-[13px] outline-none">
-          <span className="text-[11px] text-muted tracking-[0.08em]">{t.display.title}</span>
-          {options.map(option => (
-            <div key={option.label} className="flex items-center gap-3">
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span>{option.label}</span>
-                <span className="text-[11px] text-muted">{option.note}</span>
-              </span>
-              <Switch checked={option.on} label={option.label} onChange={option.set} />
+    <>
+      <Popover isOpen={open} onOpenChange={store().setDisplayOpen}>
+        <Button
+          variant="secondary"
+          aria-label={t.display.button}
+          className="gap-1.5 max-[620px]:w-9 max-[620px]:min-w-0 max-[620px]:px-0"
+        >
+          <SlidersHorizontal aria-hidden size={16} />
+          <span className="max-[620px]:hidden">{t.display.button}</span>
+        </Button>
+        <Popover.Content
+          placement="bottom end"
+          offset={6}
+          className="pop w-[300px] max-w-[calc(100vw-32px)]"
+        >
+          <Popover.Dialog aria-label={t.display.title} className="pop-pad text-[13px] outline-none">
+            <span className="text-[11px] text-muted tracking-[0.08em]">{t.display.title}</span>
+            {options.map(option => (
+              <div key={option.label} className="flex items-center gap-3">
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span>{option.label}</span>
+                  <span className="text-[11px] text-muted">{option.note}</span>
+                </span>
+                <Switch checked={option.on} label={option.label} onChange={option.set} />
+              </div>
+            ))}
+            <span className="text-[11px] text-muted">{t.display.note}</span>
+            <span aria-hidden className="h-px bg-(--separator)" />
+            <span className="text-[11px] text-muted tracking-[0.08em]">{t.settings.files}</span>
+            <div className="flex items-center gap-2">
+              <ImportButton uid={uid} size="sm" className={POPOVER_BUTTON} />
+              <ExportMenu
+                uid={uid}
+                name={name}
+                records={records}
+                size="sm"
+                className={POPOVER_BUTTON}
+              />
             </div>
-          ))}
-          <span className="text-[11px] text-muted">{t.display.note}</span>
-          <span aria-hidden className="h-px bg-(--separator)" />
-          <span className="text-[11px] text-muted tracking-[0.08em]">{t.settings.files}</span>
-          <div className="flex items-center gap-2">
-            <ImportButton uid={uid} size="sm" className={POPOVER_BUTTON} />
-            <ExportMenu
-              uid={uid}
-              name={name}
-              records={records}
+            <span aria-hidden className="h-px bg-(--separator)" />
+            <Button
+              variant="danger-soft"
               size="sm"
-              className={POPOVER_BUTTON}
-            />
-          </div>
-        </Popover.Dialog>
-      </Popover.Content>
-    </Popover>
+              isDisabled={busy}
+              onPress={() => {
+                const selection = wishArchiveTarget(store(), uid)
+                if (!selection) return
+                store().setDisplayOpen(false)
+                setTarget(selection)
+              }}
+              className="self-start gap-1.5 px-2 font-normal text-[13px]"
+            >
+              <Trash2 aria-hidden size={14} />
+              {t.deleteArchive.action}
+            </Button>
+          </Popover.Dialog>
+        </Popover.Content>
+      </Popover>
+      {target && <DeleteWishArchive target={target} name={name} onClose={() => setTarget(null)} />}
+    </>
   )
 }
