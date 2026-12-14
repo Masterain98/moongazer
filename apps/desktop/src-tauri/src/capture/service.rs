@@ -51,7 +51,7 @@ pub const SAVED_EVENT: &str = "snapshots-changed";
 /// A batch was stored while playing: its head row, the export now held.
 pub const HEAD_EVENT: &str = "snapshot-head";
 
-const GAME_PROCESSES: [&str; 2] = [CHINESE_CLIENT, "GenshinImpact.exe"];
+pub(crate) const GAME_PROCESSES: [&str; 2] = [CHINESE_CLIENT, "GenshinImpact.exe"];
 const CHINESE_CLIENT: &str = "YuanShen.exe";
 
 const TICK: Duration = Duration::from_secs(1);
@@ -1303,7 +1303,7 @@ impl Supervisor {
     fn tick(&mut self) {
         self.wishes.tick(&self.app);
         let now = Instant::now();
-        if self.run.is_some() && now >= self.next_scan {
+        if (cfg!(windows) || self.run.is_some()) && now >= self.next_scan {
             self.next_scan = now + GAME_SCAN;
             self.scan_game();
         }
@@ -1351,6 +1351,19 @@ impl Supervisor {
     }
 
     fn scan_game(&mut self) {
+        #[cfg(windows)]
+        let found = {
+            let processes =
+                crate::win::capture::find_processes(&GAME_PROCESSES, &mut self.processes);
+            crate::launcher::observe(&self.app, processes.as_deref());
+            // Keep the last sync state on scan failure. The launcher sees both
+            // clients, while auto sync still follows one session at a time.
+            let Some(processes) = processes.filter(|_| self.run.is_some()) else {
+                return;
+            };
+            processes.into_iter().next()
+        };
+        #[cfg(target_os = "linux")]
         let found = crate::win::find_process(&GAME_PROCESSES, &mut self.processes);
         match (&self.game, found) {
             (None, Some(found)) => {

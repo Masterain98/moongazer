@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Capybara_sea
+
+import { Button } from "@heroui/react"
+import { FolderOpen } from "lucide-react"
+import { useEffect } from "react"
+import { Switch } from "@/components/Switch"
+import { ROW_BUTTON, Row, Section } from "@/features/settings/parts"
+import { text } from "@/i18n"
+import { CLIENTS, GAME_FILES } from "@/lib/backend/launcher"
+import { useLauncherStore } from "@/stores/launcherStore"
+
+const t = text.launcher
+
+export function LauncherSettings() {
+  const { status, editing, launching, configure, loadError, refresh, toggleStarward } =
+    useLauncherStore()
+  useEffect(() => {
+    // Starward can be installed or removed while Moongazer stays open.
+    const check = () => void refresh()
+    check()
+    window.addEventListener("focus", check)
+    return () => window.removeEventListener("focus", check)
+  }, [refresh])
+  const busy = editing || !!launching
+  return (
+    <Section title={t.title} link="launcher">
+      {loadError ? (
+        <div className="flex items-center justify-between py-3 text-[13px] text-(--err)">
+          {t.storage}
+          <Button variant="outline" onPress={() => void refresh()}>
+            {t.retry}
+          </Button>
+        </div>
+      ) : (
+        status &&
+        CLIENTS.map(client => {
+          const { path, silent } = status.prefs[client]
+          const file = GAME_FILES[client]
+          const pick = path ? t.change : t.pick
+          return (
+            <div
+              key={client}
+              className="flex flex-col gap-2.5 border-(--separator) border-t py-3.5"
+            >
+              <div className="flex items-center justify-between gap-5">
+                <div className="flex min-w-0 flex-col gap-1">
+                  <span className="font-medium text-sm">{t[client]}</span>
+                  {path ? (
+                    <span className="select-text break-all font-mono text-[12px]">{path}</span>
+                  ) : (
+                    <span className="text-[12px] text-muted">{t.unset(file)}</span>
+                  )}
+                </div>
+                <div className="flex flex-none gap-2">
+                  {path && (
+                    <Button
+                      variant="ghost"
+                      className={ROW_BUTTON}
+                      aria-label={`${t.clear} · ${t[client]}`}
+                      isDisabled={busy}
+                      onPress={() => void configure(client, { kind: "clear" })}
+                    >
+                      {t.clear}
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    className={ROW_BUTTON}
+                    aria-label={`${pick} · ${t[client]}`}
+                    isDisabled={busy}
+                    onPress={() => void configure(client, { kind: "pick" })}
+                  >
+                    <FolderOpen aria-hidden className="size-4" />
+                    {pick}
+                  </Button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-3 text-[12px] text-muted">
+                {t.askOn}
+                <Switch
+                  checked={!silent}
+                  label={`${t.askOn} · ${t[client]}`}
+                  disabled={busy}
+                  onChange={on => void configure(client, { kind: "setSilent", silent: !on })}
+                />
+              </div>
+            </div>
+          )
+        })
+      )}
+      {status && !loadError && (
+        <Row
+          title={t.starward}
+          hint={status.starwardAvailable ? t.starwardHint : t.starwardUnavailable}
+        >
+          <Switch
+            checked={status.starwardEnabled}
+            label={t.starward}
+            disabled={busy || !status.starwardAvailable}
+            onChange={enabled => void toggleStarward(enabled)}
+          />
+        </Row>
+      )}
+    </Section>
+  )
+}
