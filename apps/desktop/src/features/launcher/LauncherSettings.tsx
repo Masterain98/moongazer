@@ -3,7 +3,8 @@
 
 import { Button } from "@heroui/react"
 import { FolderOpen } from "lucide-react"
-import { useEffect } from "react"
+import { useEffect, useState } from "react"
+import { ConfirmDelete } from "@/components/ConfirmDelete"
 import { Switch } from "@/components/Switch"
 import { ROW_BUTTON, Row, Section } from "@/features/settings/parts"
 import { text } from "@/i18n"
@@ -13,22 +14,45 @@ import { useLauncherStore } from "@/stores/launcherStore"
 const t = text.launcher
 
 export function LauncherSettings() {
-  const { status, editing, launching, configure, loadError, refresh, toggleStarward } =
-    useLauncherStore()
+  const {
+    status,
+    editing,
+    launching,
+    configure,
+    loadError,
+    refresh,
+    resetCorrupt,
+    toggleStarward,
+  } = useLauncherStore()
+  const [confirmReset, setConfirmReset] = useState(false)
   useEffect(() => {
-    // Starward can be installed or removed while Moongazer stays open.
-    const check = () => void refresh()
-    check()
-    window.addEventListener("focus", check)
-    return () => window.removeEventListener("focus", check)
+    void refresh()
   }, [refresh])
   const busy = editing || !!launching
   return (
     <Section title={t.title} link="launcher">
       {loadError ? (
-        <div className="flex items-center justify-between py-3 text-[13px] text-(--err)">
-          {t.storage}
-          <Button variant="outline" onPress={() => void refresh()}>
+        <div className="flex items-center gap-3 py-3 text-[13px] text-(--err)">
+          <span className="mr-auto">{loadError === "corrupt" ? t.corrupt : t.storage}</span>
+          {loadError === "corrupt" && (
+            <>
+              <Button variant="tertiary" isDisabled={busy} onPress={() => setConfirmReset(true)}>
+                {t.reset}
+              </Button>
+              <ConfirmDelete
+                open={confirmReset}
+                title={t.resetTitle}
+                busy={busy}
+                onAnswer={confirmed => {
+                  setConfirmReset(false)
+                  if (confirmed) void resetCorrupt()
+                }}
+              >
+                {t.resetHint}
+              </ConfirmDelete>
+            </>
+          )}
+          <Button variant="outline" isDisabled={busy} onPress={() => void refresh()}>
             {t.retry}
           </Button>
         </div>

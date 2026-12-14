@@ -3,6 +3,7 @@
 
 //! Windows game discovery and launch. Only confirmed preferences reach the database.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,27 @@ impl Client {
     }
 
     fn validate(self, path: &Path) -> Result<(), Error> {
-        if !self.matches(path) || !path.is_file() || !win::capture::is_game_binary(path) {
+        let data = match self {
+            Self::Cn => "YuanShen_Data",
+            Self::Global => "GenshinImpact_Data",
+        };
+        if !self.matches(path)
+            || !path.is_file()
+            || !path
+                .with_file_name(data)
+                .join("globalgamemanagers")
+                .is_file()
+            || !win::capture::is_game_binary(path)
+            || !win::trust::verified_signer(path).is_some_and(|publisher| {
+                [
+                    "miHoYo Co.,Ltd.",
+                    "miHoYo Co., Ltd.",
+                    "COGNOSPHERE PTE. LTD.",
+                ]
+                .iter()
+                .any(|name| publisher.eq_ignore_ascii_case(name))
+            })
+        {
             return Err(Error::InvalidGame);
         }
         Ok(())
@@ -62,6 +83,13 @@ struct Preferences {
 }
 
 impl Preferences {
+    fn load(storage: &Storage) -> Result<Self, Error> {
+        match storage.read_setting(KEY).map_err(|_| Error::Storage)? {
+            Some(json) => serde_json::from_str(&json).map_err(|_| Error::Corrupt),
+            None => Ok(Self::default()),
+        }
+    }
+
     fn save(&self, storage: &Storage) -> Result<(), Error> {
         let json = serde_json::to_string(self).map_err(|_| Error::Storage)?;
         storage.set_setting(KEY, &json).map_err(|_| Error::Storage)
@@ -236,34 +264,63 @@ pub enum Error {
     ScanFailed,
     Cancelled,
     Storage,
+    Corrupt,
     Failed(String),
 }
 
 pub struct Launcher {
     status: Mutex<Option<Status>>,
     launching: Mutex<()>,
+    retry_event: AtomicBool,
 }
 
 impl Launcher {
     pub fn new(storage: &Storage) -> Self {
-        let prefs = storage
-            .read_setting(KEY)
-            .ok()
-            .and_then(|value| match value {
-                Some(json) => serde_json::from_str(&json).ok(),
-                None => Some(Preferences::default()),
-            });
         Self {
-            status: Mutex::new(prefs.map(|prefs| Status {
+            status: Mutex::new(Preferences::load(storage).ok().map(|prefs| Status {
                 prefs,
                 ..Status::default()
             })),
             launching: Mutex::new(()),
+            retry_event: AtomicBool::new(false),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Status>> {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn snapshot(&self, storage: &Storage, reset_corrupt: bool) -> Result<Status, Error> {
+        let mut state = self.lock();
+        if let Some(status) = &*state {
+            return Ok(status.clone());
+        }
+        // Always retry the read. A transient error or a repaired value must
+        // never be overwritten, even by a stale reset dialog.
+        let prefs = match Preferences::load(storage) {
+            Err(Error::Corrupt) if reset_corrupt => {
+                let defaults = Preferences::default();
+                defaults.save(storage)?;
+                defaults
+            }
+            result => result?,
+        };
+        Ok(state
+            .insert(Status {
+                prefs,
+                ..Status::default()
+            })
+            .clone())
+    }
+
+    fn notify(&self, changed: bool, emit: impl FnOnce() -> Result<(), tauri::Error>) {
+        if changed || self.retry_event.load(Ordering::Relaxed) {
+            let result = emit();
+            self.retry_event.store(result.is_err(), Ordering::Relaxed);
+            if let Err(err) = result {
+                tracing::warn!(%err, "retrying launcher notification on the next scan");
+            }
+        }
     }
 
     fn configure(
@@ -311,9 +368,7 @@ pub fn observe(app: &AppHandle, processes: Option<&[Running]>) {
         .as_mut()
         .is_some_and(|s| s.observe(processes, |pid| win::grant::image_path(pid).ok()));
     drop(state);
-    if changed {
-        let _ = app.emit(CHANGED, ());
-    }
+    launcher.notify(changed, || app.emit(CHANGED, ()));
 }
 
 #[derive(Serialize)]
@@ -325,16 +380,27 @@ pub struct LauncherView {
 }
 
 #[tauri::command]
-pub async fn launcher_status(launcher: State<'_, Launcher>) -> Result<LauncherView, Error> {
+pub async fn launcher_status(
+    launcher: State<'_, Launcher>,
+    storage: State<'_, Storage>,
+) -> Result<LauncherView, Error> {
     // Do not hold the launcher's lock during a shell lookup.
     let starward_available = tauri::async_runtime::spawn_blocking(win::starward::available)
         .await
         .unwrap_or(false);
-    let status = launcher.lock().clone().ok_or(Error::Storage)?;
+    let status = launcher.snapshot(&storage, false)?;
     Ok(LauncherView {
         status,
         starward_available,
     })
+}
+
+#[tauri::command]
+pub async fn reset_corrupt_launcher(
+    launcher: State<'_, Launcher>,
+    storage: State<'_, Storage>,
+) -> Result<(), Error> {
+    launcher.snapshot(&storage, true).map(drop)
 }
 
 #[tauri::command]
@@ -369,17 +435,25 @@ pub enum LaunchOutcome {
     StarwardFailed,
 }
 
-// Only a successful launch owns a playtime request. Process scans also see
-// externally launched games and must never trigger this.
-fn after_launch(
+// Keep the last process check adjacent to the shell call. Independent
+// launchers don't participate in our lock and can still race Windows/UAC.
+fn launch_checked(
     client: Client,
-    pid: u32,
     preference: Option<bool>,
+    is_running: impl FnOnce() -> Option<bool>,
+    open: impl FnOnce() -> Result<u32, ElevateError>,
     available: impl FnOnce() -> bool,
     send: impl FnOnce(&str) -> bool,
-) -> LaunchOutcome {
+) -> Result<LaunchOutcome, Error> {
+    if is_running().ok_or(Error::ScanFailed)? {
+        return Err(Error::Running);
+    }
+    let pid = open().map_err(|e| match e {
+        ElevateError::Declined => Error::Cancelled,
+        ElevateError::Failed(err) => Error::Failed(err.to_string()),
+    })?;
     if preference == Some(false) || !available() {
-        return LaunchOutcome::Started;
+        return Ok(LaunchOutcome::Started);
     }
     let region = match client {
         Client::Cn => "hk4e_cn",
@@ -391,9 +465,9 @@ fn after_launch(
         || pid > i32::MAX as u32
         || !send(&format!("starward://playtime/{region}?pid={pid}"))
     {
-        return LaunchOutcome::StarwardFailed;
+        return Ok(LaunchOutcome::StarwardFailed);
     }
-    LaunchOutcome::Started
+    Ok(LaunchOutcome::Started)
 }
 
 #[tauri::command]
@@ -414,26 +488,21 @@ pub async fn launch_game(app: AppHandle, client: Client) -> Result<LaunchOutcome
             (path, prefs.starward)
         };
         client.validate(&path)?;
-        let processes = win::capture::find_processes(&GAME_PROCESSES, &mut Vec::new())
-            .ok_or(Error::ScanFailed)?;
-        if !processes.is_empty() {
-            return Err(Error::Running);
-        }
         let owner = app
             .get_webview_window("main")
             .and_then(|w| w.hwnd().ok())
             .map(|h| h.0 as isize);
-        let pid = win::capture::open_game(&path, owner).map_err(|e| match e {
-            ElevateError::Declined => Error::Cancelled,
-            ElevateError::Failed(err) => Error::Failed(err.to_string()),
-        })?;
-        Ok(after_launch(
+        launch_checked(
             client,
-            pid,
             starward,
+            || {
+                win::capture::find_processes(&GAME_PROCESSES, &mut Vec::new())
+                    .map(|ps| !ps.is_empty())
+            },
+            || win::capture::open_game(&path, owner),
             win::starward::available,
             win::starward::send_playtime,
-        ))
+        )
     })
     .await
     .map_err(|err| Error::Failed(err.to_string()))?
@@ -467,43 +536,89 @@ mod tests {
         ] {
             for pref in [None, Some(true)] {
                 let mut calls = Vec::new();
-                let result = after_launch(
+                let result = launch_checked(
                     client,
-                    1122,
                     pref,
+                    || Some(false),
+                    || Ok(1122),
                     || true,
                     |uri| {
                         calls.push(uri.to_owned());
                         true
                     },
                 );
-                assert_eq!(result, LaunchOutcome::Started);
+                assert_eq!(result.unwrap(), LaunchOutcome::Started);
                 assert_eq!(calls, [expected]);
             }
         }
     }
 
     #[test]
+    fn last_scan_and_cancelled_launch_never_dispatch_playtime() {
+        for running in [Some(true), None] {
+            let result = launch_checked(
+                Client::Cn,
+                None,
+                || running,
+                || panic!("must not launch"),
+                || panic!("must not query"),
+                |_| panic!("must not send"),
+            );
+            assert!(matches!(
+                (running, result),
+                (Some(true), Err(Error::Running)) | (None, Err(Error::ScanFailed))
+            ));
+        }
+        let cancelled = launch_checked(
+            Client::Cn,
+            None,
+            || Some(false),
+            || Err(ElevateError::Declined),
+            || panic!("must not query"),
+            |_| panic!("must not send"),
+        );
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+    }
+
+    #[test]
     fn playtime_is_optional_and_never_turns_a_launch_into_an_error() {
         for (pref, available) in [(None, false), (Some(true), false), (Some(false), true)] {
             assert_eq!(
-                after_launch(Client::Cn, 42, pref, || available, |_| panic!("disabled")),
+                launch_checked(
+                    Client::Cn,
+                    pref,
+                    || Some(false),
+                    || Ok(42),
+                    || available,
+                    |_| panic!("disabled")
+                )
+                .unwrap(),
                 LaunchOutcome::Started
             );
         }
         for pid in [0, u32::MAX] {
             assert_eq!(
-                after_launch(
+                launch_checked(
                     Client::Global,
-                    pid,
                     None,
+                    || Some(false),
+                    || Ok(pid),
                     || true,
                     |_| panic!("invalid PID")
-                ),
+                )
+                .unwrap(),
                 LaunchOutcome::StarwardFailed
             );
         }
-        let warning = after_launch(Client::Cn, 42, None, || true, |_| false);
+        let warning = launch_checked(
+            Client::Cn,
+            None,
+            || Some(false),
+            || Ok(42),
+            || true,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(serde_json::to_value(warning).unwrap(), "starwardFailed");
     }
 
@@ -642,15 +757,114 @@ mod tests {
     }
 
     #[test]
+    fn failed_event_is_retried_even_without_a_new_process_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::new(&Storage::open(dir.path().into()));
+        launcher.notify(true, || {
+            Err(tauri::Error::Io(std::io::Error::other("offline")))
+        });
+        let mut retried = false;
+        launcher.notify(false, || {
+            retried = true;
+            Ok(())
+        });
+        assert!(retried);
+        launcher.notify(false, || panic!("already delivered"));
+    }
+
+    #[test]
+    fn corrupt_settings_require_explicit_reset_and_retries_preserve_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().into());
+        storage.set_setting(KEY, "{").unwrap();
+        let launcher = Launcher::new(&storage);
+        assert!(matches!(
+            launcher.snapshot(&storage, false),
+            Err(Error::Corrupt)
+        ));
+        assert_eq!(storage.read_setting(KEY).unwrap().as_deref(), Some("{"));
+        let pending_reset = Launcher::new(&storage);
+        let repaired = Preferences {
+            starward: Some(false),
+            ..Preferences::default()
+        };
+        repaired.save(&storage).unwrap();
+        assert_eq!(
+            launcher.snapshot(&storage, false).unwrap().prefs.starward,
+            Some(false)
+        );
+        assert_eq!(
+            pending_reset
+                .snapshot(&storage, true)
+                .unwrap()
+                .prefs
+                .starward,
+            Some(false)
+        );
+        storage.set_setting(KEY, "invalid").unwrap();
+        let broken = Launcher::new(&storage);
+        assert!(broken.snapshot(&storage, true).is_ok());
+        assert!(Preferences::load(&storage).unwrap() == Preferences::default());
+    }
+
+    #[test]
+    fn declined_paths_survive_reopening_the_database_without_storing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut games = [game(Client::Cn, 10), game(Client::Global, 20)];
+        let cn = PathBuf::from(r"D:\Games\YuanShen.exe");
+        let global = PathBuf::from(r"D:\Games\GenshinImpact.exe");
+        {
+            let storage = Storage::open(dir.path().into());
+            let launcher = Launcher::new(&storage);
+            launcher
+                .lock()
+                .as_mut()
+                .unwrap()
+                .observe(Some(&games), |pid| {
+                    Some(if pid == 10 {
+                        cn.clone()
+                    } else {
+                        global.clone()
+                    })
+                });
+            launcher
+                .configure(&storage, Client::Cn, decline(&cn, false), None)
+                .unwrap();
+            launcher
+                .configure(&storage, Client::Global, decline(&global, true), None)
+                .unwrap();
+        }
+        let storage = Storage::open(dir.path().into());
+        assert!(
+            !storage
+                .read_setting(KEY)
+                .unwrap()
+                .unwrap()
+                .contains("Games")
+        );
+        let mut status = Launcher::new(&storage).snapshot(&storage, false).unwrap();
+        assert!(status.prefs.global.silent);
+        assert_eq!(status.prefs.cn.skipped_run, Some((10, 100)));
+        status.observe(Some(&games), |_| panic!("already declined this session"));
+        games[0].started_ms = Some(101);
+        games[1].started_ms = Some(101);
+        status.observe(Some(&games), |pid| {
+            assert_eq!(pid, 10);
+            Some(cn.clone())
+        });
+        assert_eq!(status.cn.candidate, Some(cn));
+        assert!(status.global.candidate.is_none());
+    }
+
+    #[test]
     fn only_confirmed_settings_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path().into());
-        let launcher = Launcher::new(&storage);
         let path = dir.path().join("YuanShen.exe");
-        std::fs::copy(win::capture::system_dir().unwrap().join("where.exe"), &path).unwrap();
-        launcher
-            .configure(&storage, Client::Cn, Action::Pick, Some(path.clone()))
-            .unwrap();
+        let mut prefs = Preferences::default();
+        prefs.cn.path = Some(path.clone());
+        prefs.save(&storage).unwrap();
+        let launcher = Launcher::new(&storage);
         launcher
             .configure(
                 &storage,
@@ -693,6 +907,11 @@ mod tests {
         assert!(Client::Cn.validate(&path).is_err());
         // A trusted Windows PE fixture for file checks only. No process is launched.
         std::fs::copy(win::capture::system_dir().unwrap().join("where.exe"), &path).unwrap();
+        let data = dir.path().join("YuanShen_Data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("globalgamemanagers"), []).unwrap();
+        assert!(win::capture::is_game_binary(&path));
+        assert!(Client::Cn.validate(&path).is_err());
         assert!(
             status
                 .change(Client::Global, Action::Pick, Some(path.clone()))
@@ -704,20 +923,51 @@ mod tests {
             save: true,
             silent: false,
         };
-        status.change(Client::Cn, answer, None).unwrap();
-        assert_eq!(status.prefs.cn.path.as_ref(), Some(&path));
-        assert!(status.cn.candidate.is_none());
+        assert!(matches!(
+            status.change(Client::Cn, answer, None),
+            Err(Error::InvalidGame)
+        ));
+        assert!(status.prefs.cn.path.is_none());
+        assert!(status.cn.candidate.is_some());
         assert!(
             status
                 .change(Client::Cn, Action::Pick, Some(dir.path().join("wrong.exe")))
                 .is_err()
         );
-        assert_eq!(status.prefs.cn.path.as_ref(), Some(&path));
-        status.change(Client::Cn, Action::Clear, None).unwrap();
+        assert!(status.change(Client::Cn, Action::Pick, Some(path)).is_err());
         assert!(status.prefs.cn.path.is_none());
+    }
+
+    #[test]
+    #[ignore = "set MOONGAZER_TEST_GAME to an installed game executable; never launches it"]
+    fn installed_game_passes_selection_and_confirmation() {
+        let path = PathBuf::from(std::env::var_os("MOONGAZER_TEST_GAME").unwrap());
+        let client = if Client::Cn.matches(&path) {
+            Client::Cn
+        } else {
+            Client::Global
+        };
+        let mut status = Status::default();
         status
-            .change(Client::Cn, Action::Pick, Some(path.clone()))
+            .change(client, Action::Pick, Some(path.clone()))
             .unwrap();
-        assert_eq!(status.prefs.cn.path, Some(path));
+        status.change(client, Action::Clear, None).unwrap();
+        status.observe(Some(&[game(client, 1)]), |_| Some(path.clone()));
+        status
+            .change(
+                client,
+                Action::Answer {
+                    candidate: path.clone(),
+                    save: true,
+                    silent: false,
+                },
+                None,
+            )
+            .unwrap();
+        let prefs = match client {
+            Client::Cn => status.prefs.cn,
+            Client::Global => status.prefs.global,
+        };
+        assert_eq!(prefs.path, Some(path));
     }
 }

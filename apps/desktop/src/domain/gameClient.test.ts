@@ -20,7 +20,7 @@ const both = {
 
 describe("game launch button", () => {
   it("follows the displayed account only when both clients are configured", () => {
-    for (const uid of [100000001, 200000001, 300000001, 500000001])
+    for (const uid of [100000001, 180000001, 200000001, 300000001, 500000001])
       expect(launchButtonState(both, uid)).toBe("cn")
     for (const uid of [600000001, 700000001, 800000001, 900000001, 1800000001])
       expect(launchButtonState(both, uid)).toBe("global")
@@ -40,13 +40,11 @@ describe("game launch button", () => {
       expect(launchButtonState(idle, null, null)).toBe(initial)
     }
   })
-  it("hides the launcher when the scan is pending or no paths have been saved", () => {
+  it("keeps the running clock without paths and hides the idle control", () => {
     expect(launchButtonState({ ...both, running: null }, 100000001, null)).toBeNull()
-    for (const running of [true, false]) {
-      expect(
-        launchButtonState({ ...both, running, prefs: { cn: none, global: none } }, 100000001, null),
-      ).toBeNull()
-    }
+    const empty = { ...both, prefs: { cn: none, global: none } }
+    expect(launchButtonState({ ...empty, running: true }, null)).toBe("running")
+    expect(launchButtonState(empty, null)).toBeNull()
   })
   it("uses the Starward default only while available and respects explicit preferences", () => {
     for (const starward of [null, false, true]) {

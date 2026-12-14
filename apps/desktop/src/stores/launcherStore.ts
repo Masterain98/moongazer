@@ -13,6 +13,7 @@ import {
   type LauncherStatus,
   launcherStatus,
   launchGame,
+  resetCorruptLauncher,
   setStarward,
 } from "@/lib/backend/launcher"
 
@@ -38,7 +39,7 @@ function reason(e: unknown, client: Client) {
 
 type LauncherState = {
   status: LauncherStatus | null
-  loadError: boolean
+  loadError: "storage" | "corrupt" | null
   editing: boolean
   launching: Client | null
   repair: Client | null
@@ -46,6 +47,7 @@ type LauncherState = {
   starwardWarning: boolean
   toggleStarward: (enabled: boolean) => Promise<void>
   refresh: () => Promise<void>
+  resetCorrupt: () => Promise<void>
   configure: (client: Client, action: Action) => Promise<boolean>
   launch: (client: Client) => Promise<void>
   closeRepair: () => void
@@ -62,11 +64,12 @@ export function hasGameClock({ status, loadError }: LauncherState) {
 }
 
 let reads = 0
+let attempt = 0
 let timeout: ReturnType<typeof setTimeout> | undefined
 
 export const useLauncherStore = create<LauncherState>((set, get) => ({
   status: null,
-  loadError: false,
+  loadError: null,
   editing: false,
   launching: null,
   repair: null,
@@ -90,13 +93,27 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
     try {
       const status = await launcherStatus()
       if (read !== reads) return
-      set({ status, loadError: false })
+      set({ status, loadError: null })
       if (status.running) {
+        ++attempt
         clearTimeout(timeout)
         set({ launching: null, repair: null })
       }
+    } catch (e) {
+      if (read === reads)
+        set({ loadError: toBackendError(e).kind === "corrupt" ? "corrupt" : "storage" })
+    }
+  },
+  async resetCorrupt() {
+    if (get().loadError !== "corrupt" || get().editing) return
+    set({ editing: true })
+    try {
+      await resetCorruptLauncher()
+      await get().refresh()
     } catch {
-      if (read === reads) set({ loadError: true })
+      set({ error: t.storage })
+    } finally {
+      set({ editing: false })
     }
   },
   async configure(client, action) {
@@ -116,18 +133,21 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
   },
   async launch(client) {
     if (get().launching || get().editing || get().status?.running !== false) return
+    const id = ++attempt
     set({ launching: client, repair: null, error: null })
     try {
       const outcome = await launchGame(client)
       if (outcome === "starwardFailed") set({ starwardWarning: true })
       // A quick exit or a failed start must not leave the button busy forever.
-      if (get().launching === client) {
+      if (attempt === id) {
         timeout = setTimeout(async () => {
+          if (attempt !== id) return
           await get().refresh()
-          if (get().launching === client) set({ launching: null, error: t.timeout })
+          if (attempt === id) set({ launching: null, error: t.timeout })
         }, 15000)
       }
     } catch (e) {
+      if (attempt !== id) return
       const { kind } = toBackendError(e)
       set({ launching: null })
       if (kind === "invalidGame") set({ repair: client })

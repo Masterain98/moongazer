@@ -201,6 +201,8 @@ fn main() {
             #[cfg(windows)]
             launcher::launcher_status,
             #[cfg(windows)]
+            launcher::reset_corrupt_launcher,
+            #[cfg(windows)]
             launcher::configure_game,
             #[cfg(windows)]
             launcher::set_starward,

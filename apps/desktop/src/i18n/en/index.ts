@@ -900,6 +900,11 @@ export const en: Text = {
     running: "Genshin Impact is already running or starting.",
     scanFailed: "Couldn’t check whether the game is running. Try again later.",
     storage: "Couldn’t read or save game launch settings.",
+    corrupt: "Game launch settings are damaged. Try reading them again or reset them.",
+    reset: "Reset launch settings",
+    resetTitle: "Delete damaged game launch settings?",
+    resetHint:
+      "This clears saved game paths and restores the defaults for path prompts and Starward tracking. Game files and account data will be kept.",
     changed: "The detected path changed. Check it again.",
     failed: "Operation failed",
     timeout: "No game process detected yet. Check whether the game started.",

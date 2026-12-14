@@ -9,7 +9,7 @@ import { text } from "@/i18n"
 import { CLIENTS } from "@/lib/backend/launcher"
 import { formatElapsed } from "@/lib/format"
 import { useNow } from "@/lib/useNow"
-import { useAccountStore } from "@/stores/accountStore"
+import { shownGroup, useAccountStore } from "@/stores/accountStore"
 import { useLauncherStore } from "@/stores/launcherStore"
 
 const t = text.launcher
@@ -30,7 +30,7 @@ function GameClock({ startedAt }: { startedAt: number }) {
 
 /** A sibling of the account popover trigger, including in the compact sidebar. */
 export function GameLaunchButton() {
-  const uid = useAccountStore(s => s.group?.uid ?? null)
+  const uid = useAccountStore(s => shownGroup(s)?.uid ?? null)
   const { status, launching, editing, launch, loadError } = useLauncherStore()
   if (!status || loadError) return null
   const target = launchButtonState(status, uid, launching)

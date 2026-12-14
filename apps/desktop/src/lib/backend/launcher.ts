@@ -61,6 +61,10 @@ export async function launcherStatus() {
   return parseLauncherStatus(await call("launcher_status"))
 }
 
+export async function resetCorruptLauncher() {
+  await call("reset_corrupt_launcher")
+}
+
 export function onLauncherChange(refresh: () => void) {
   return listen("launcher-changed", refresh)
 }

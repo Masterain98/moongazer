@@ -20,18 +20,22 @@ export function LauncherEvents() {
   const ready = useSnapshotStore(s => s.snapshots !== null || !!s.loadError)
   useEffect(() => {
     let active = true
-    const listener = onLauncherChange(() => void refresh())
+    const check = () => void refresh()
+    // Reconcile changes missed while the webview was hidden, on any page.
+    window.addEventListener("focus", check)
+    const listener = onLauncherChange(check)
     // Subscribe first so that even a game open before Moongazer is observed.
     void listener.then(
       () => {
         if (active) void refresh()
       },
       () => {
-        if (active) useLauncherStore.setState({ loadError: true })
+        if (active) useLauncherStore.setState({ loadError: "storage" })
       },
     )
     return () => {
       active = false
+      window.removeEventListener("focus", check)
       void listener.then(
         stop => stop(),
         () => {},
