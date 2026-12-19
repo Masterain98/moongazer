@@ -450,6 +450,10 @@ export async function openVideoSearch(keyword: string) {
   await call("open_video_search", { keyword })
 }
 
+export async function openSpincrystalMap(markerId: number) {
+  await call("open_spincrystal_map", { markerId })
+}
+
 /** The Bilibili page the anecdotes guide comes from; its address is fixed on the Rust side. */
 export async function openTravelersTales() {
   await call("open_travelers_tales")
