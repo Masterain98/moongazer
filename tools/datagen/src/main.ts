@@ -48,6 +48,7 @@ import { buildOverview, type Overview } from "./overview.ts"
 import { buildPlanner, type Planner } from "./planner.ts"
 import { buildQuests } from "./quests.ts"
 import { visionNames } from "./snap.ts"
+import { spincrystalMarkers } from "./spincrystalMarkers.ts"
 import { buildTables, type Tables } from "./tables.ts"
 import { gameVersion } from "./versions.ts"
 import { buildUgcItems, buildWishes, idsByName } from "./wishes.ts"
@@ -230,7 +231,7 @@ const localized = async (
   }
   const manual = (texts: Record<string, string>) =>
     Object.fromEntries(Object.entries(texts).map(([id, text]) => [id, g.manual(text)]))
-  return [
+  const output: [string, string, object][] = [
     [
       join(dir, "names.json"),
       count(tables, MINIMUM),
@@ -285,6 +286,19 @@ const localized = async (
       },
     ],
   ]
+  // The same file serves both languages. Always replace it, even on a build without a map.
+  if (language === "CHS") {
+    const markers = await spincrystalMarkers(
+      collection.spincrystals,
+      process.env.MOONGAZER_SPINCRYSTAL_INPUT,
+    )
+    output.push([
+      join(dir, "spincrystalMarkers.json"),
+      `${Object.keys(markers).length} spincrystals with map locations`,
+      markers,
+    ])
+  }
+  return output
 }
 
 const en = inEnglish(zh)
