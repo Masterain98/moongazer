@@ -7,8 +7,10 @@ import { text } from "@/i18n"
 import { SpincrystalMapButton } from "./SpincrystalMapButton"
 
 const label = "Example"
-const render = (markers: number[]) =>
-  renderToStaticMarkup(<SpincrystalMapButton label={label} markers={markers} />)
+
+function render(markers: number[]) {
+  return renderToStaticMarkup(<SpincrystalMapButton label={label} markers={markers} />)
+}
 
 describe("spincrystal locations", () => {
   it("leaves the location alone without a marker", () => {

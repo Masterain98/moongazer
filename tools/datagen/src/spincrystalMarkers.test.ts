@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { format } from "node:util"
 import { fetchSpincrystals } from "./kongying.ts"
 import { spincrystalText } from "./manual.ts"
 import { matchMarkers, spincrystalMarkers } from "./spincrystalMarkers.ts"
@@ -74,13 +75,25 @@ test("only the material IDs and ordered location IDs survive the two map queries
 })
 
 test("authentication failures do not retry or expose the response", async t => {
+  const body = "private-response-marker"
+  const messages: string[] = []
+  function capture(...args: unknown[]) {
+    messages.push(format(...args))
+  }
+  t.mock.method(console, "log", capture)
+  t.mock.method(console, "info", capture)
+  t.mock.method(console, "debug", capture)
+  t.mock.method(console, "warn", capture)
+  t.mock.method(console, "error", capture)
+
   const mock = t.mock.method(globalThis, "fetch", async (url: string) =>
     url.endsWith("/src/service/user_request.js")
       ? new Response("function quest_request() { Authorization: `Basic c3ludGhldGljOnZhbHVl` }")
-      : new Response("private", { status: 401 }),
+      : new Response(body, { status: 401 }),
   )
   await assert.rejects(fetchSpincrystals(), { message: "Map request refused" })
   assert.equal(mock.mock.callCount(), 2)
+  assert.ok(!messages.some(message => message.includes(body)), "response body reached the console")
 })
 
 test("a changed guest login format stops before querying the map", async t => {
