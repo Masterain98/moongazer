@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Choose which guide searches to show for achievements, quests and anecdotes in Settings, with options for Bilibili, YouTube, Miyoushe and HoYoLAB.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

@@ -22,6 +22,7 @@ import { useCaptureStore } from "@/stores/captureStore"
 import { useRestartStore } from "@/stores/restartStore"
 import { useWishStore } from "@/stores/wishStore"
 import { CaptureMethodRows } from "./CaptureMethod"
+import { GuideSettings } from "./GuideSettings"
 import { HutaoImportRow } from "./HutaoImport"
 import { LauncherSettings } from "./LauncherSettings"
 import { ROW_BUTTON, Row, Section, Segments } from "./parts"
@@ -71,6 +72,7 @@ export function SettingsPage() {
       <h1 className="font-semibold text-[20px] leading-[1.3]">{text.settings.title}</h1>
       <GeneralPanel />
       <AppearancePanel />
+      <GuideSettings />
       {WINDOWS && <LauncherSettings />}
       <SyncSection />
       <WishSection />
