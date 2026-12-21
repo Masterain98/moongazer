@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Character details now link to available guides from Miyoushe and HoYoLAB.
+
+### Changed
+
+- Radiant Spincrystal map locations now update as needed when you open the list.
+
+### Fixed
+
+- Guide links in character details now follow the guide source settings.
+
 ## [0.8.2] - 2026-12-22
 
 ### Fixed
