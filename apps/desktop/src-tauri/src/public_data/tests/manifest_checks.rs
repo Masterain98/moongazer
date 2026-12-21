@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Capybara_sea
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use super::*;
@@ -112,18 +113,18 @@ fn concurrent_checks_and_restart_share_the_hour() {
                 .unwrap()
                 .starts_with("GET /cn/v1/manifest HTTP/1.1")
         );
-        assert_eq!(service.target(KIND, None).await.as_deref(), Some(A));
-        assert_eq!(service.target(Dataset::Characters, None).await, None);
+        assert_eq!(service.target(KIND, None, || {}).await.as_deref(), Some(A));
+        assert_eq!(service.target(Dataset::Characters, None, || {}).await, None);
 
         let restored = manifest::Service::new(client(), root.clone(), dir.path().into());
         assert!(!restored.check(|| stamp + 3599).await);
-        assert_eq!(restored.target(KIND, None).await.as_deref(), Some(A));
+        assert_eq!(restored.target(KIND, None, || {}).await.as_deref(), Some(A));
         let another = manifest::Service::new(
             client(),
             root.join("/global/v1/").unwrap(),
             dir.path().into(),
         );
-        assert_eq!(another.target(KIND, None).await, None);
+        assert_eq!(another.target(KIND, None, || {}).await, None);
     });
 }
 
@@ -151,7 +152,7 @@ fn hourly_revalidation_keeps_the_manifest_and_its_targets() {
         assert!(request.contains("if-none-match: \"previous\""));
         let next = manifest::Service::new(client(), root, dir.path().into());
         assert!(!next.check(|| stamp + 3599).await);
-        assert_eq!(next.target(KIND, None).await.as_deref(), Some(A));
+        assert_eq!(next.target(KIND, None, || {}).await.as_deref(), Some(A));
     });
 }
 
@@ -167,7 +168,7 @@ fn a_newer_local_index_waits_for_the_next_manifest_before_replacing_it() {
         sent.join().unwrap();
         let mut local = cached(A);
         local.checked_at = stamp - 30;
-        let target = service.target(KIND, Some(&local)).await;
+        let target = service.target(KIND, Some(&local), || {}).await;
         assert!(target.is_none());
         let same = download(
             &service.client,
@@ -197,9 +198,11 @@ fn a_reverted_manifest_reuses_the_original_body_only_if_still_installed() {
         });
         store(&dir.path().join("manifest.json"), &previous).unwrap();
         let service = manifest::Service::new(client(), root, dir.path().into());
-        assert!(service.check(now).await);
+        let notices = Cell::new(0);
+        let notify = || notices.set(notices.get() + 1);
+        let target = service.target(KIND, Some(&cached(A)), notify).await;
+        assert_eq!(notices.get(), 1);
         sent.join().unwrap();
-        let target = service.target(KIND, Some(&cached(A))).await;
         assert_eq!(target.as_deref(), Some(A));
         let same = download(
             &service.client,
@@ -212,8 +215,10 @@ fn a_reverted_manifest_reuses_the_original_body_only_if_still_installed() {
         .await
         .unwrap();
         assert!(same.is_none());
-        let (url, sent) = serve("200 OK", &with_version(A));
-        let target = service.target(KIND, Some(&cached(B))).await;
+        let older = with_version(A).replace("2026-12-20", "2026-12-19");
+        let (url, sent) = serve("200 OK", &older);
+        let target = service.target(KIND, Some(&cached(B)), notify).await;
+        assert_eq!(notices.get(), 1);
         let current = download(
             &service.client,
             url,
@@ -250,12 +255,10 @@ fn changed_manifest_bypasses_the_day_limit_without_marking_a_stale_body_current(
             .await
             .unwrap();
         assert!(same.is_none());
-        let older = with_version(B).replace("2026-12-20", "2026-12-19");
         for (status, body) in [
             ("304 Not Modified", ""),
             ("200 OK", &with_version(A)),
             ("200 OK", MAP),
-            ("200 OK", &older),
         ] {
             let (url, sent) = serve(status, body);
             assert!(
@@ -270,6 +273,65 @@ fn changed_manifest_bypasses_the_day_limit_without_marking_a_stale_body_current(
                     .contains("if-none-match: \"fixture\"")
             );
         }
+        let older = with_version(B).replace("2026-12-20", "2026-12-19");
+        let (url, sent) = serve("200 OK", &older);
+        assert!(
+            download(&client, url, KIND, Some(cached(A)), None, DAY * 2)
+                .await
+                .is_err()
+        );
+        sent.join().unwrap();
+    });
+}
+
+#[test]
+fn a_download_retained_in_memory_takes_precedence_over_the_disk_copy() {
+    tauri::async_runtime::block_on(async {
+        let (url, sent) = serve("200 OK", &with_version(B));
+        let root = url.join("/cn/v1/").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KIND.file());
+        store(&path, &cached(A)).unwrap();
+        store(
+            &dir.path().join("manifest.json"),
+            &serde_json::json!({
+                "root": root.as_str(),
+                "etag": null,
+                "checked_at": now(),
+                "data": {"maps.spincrystals": {"version": B}}
+            }),
+        )
+        .unwrap();
+        let service = manifest::Service::new(client(), root, dir.path().into());
+        let first = load_index(&service, Some(&path), KIND, false, || {})
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(first.version(), Some(A));
+        // Use a directory as the target so saving the response must fail.
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        let latest = load_index(&service, Some(&blocked), KIND, true, || {})
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(latest.version(), Some(B));
+        sent.join().unwrap();
+        assert_eq!(read(&path, KIND).unwrap().data.version(), Some(A));
+        let installed = load_index(&service, Some(&path), KIND, false, || {})
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(installed.version(), Some(B));
+        assert!(
+            load_index(&service, Some(&path), KIND, true, || {})
+                .await
+                .ok()
+                .is_some_and(|index| index.is_none())
+        );
     });
 }
 
@@ -287,7 +349,12 @@ fn unavailable_or_invalid_manifest_falls_back_to_legacy_validation() {
                 manifest::Service::new(client(), url.join("/cn/v1/").unwrap(), dir.path().into());
             assert!(service.check(now).await);
             sent.join().unwrap();
-            assert!(service.target(KIND, Some(&cached(A))).await.is_none());
+            assert!(
+                service
+                    .target(KIND, Some(&cached(A)), || {})
+                    .await
+                    .is_none()
+            );
             assert!(!dir.path().join("manifest.json").exists());
         }
         let old = Cached {

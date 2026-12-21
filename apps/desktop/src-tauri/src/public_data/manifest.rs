@@ -104,6 +104,8 @@ pub(super) struct Service {
     pub(super) root: Url,
     file: PathBuf,
     state: Mutex<State>,
+    markers: Mutex<Option<Cached>>,
+    guides: Mutex<Option<Cached>>,
 }
 
 impl Service {
@@ -119,6 +121,15 @@ impl Service {
                 current,
                 attempted_at,
             }),
+            markers: Mutex::new(None),
+            guides: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn installed(&self, kind: Dataset) -> &Mutex<Option<Cached>> {
+        match kind {
+            Dataset::Spincrystals => &self.markers,
+            Dataset::Characters => &self.guides,
         }
     }
 
@@ -161,14 +172,29 @@ impl Service {
         true
     }
 
-    pub(super) async fn target(&self, kind: Dataset, cached: Option<&Cached>) -> Option<String> {
+    async fn check_notifying(&self, notify: impl FnOnce()) {
+        if self.check(now).await {
+            notify();
+        }
+    }
+
+    pub(super) async fn target(
+        &self,
+        kind: Dataset,
+        cached: Option<&Cached>,
+        notify: impl FnOnce(),
+    ) -> Option<String> {
         if cached.is_none() {
             // A first download has no local content to compare and must not wait for discovery.
             return self.state.try_lock().ok()?.target(kind, None, now());
         }
-        self.check(now).await;
+        self.check_notifying(notify).await;
         self.state.lock().await.target(kind, cached, now())
     }
+}
+
+pub(super) fn notify(app: &AppHandle) {
+    let _ = app.emit("public-manifest-checked", ());
 }
 
 pub fn start(app: &AppHandle, dir: PathBuf) {
@@ -187,9 +213,7 @@ pub fn start(app: &AppHandle, dir: PathBuf) {
     tauri::async_runtime::spawn(async move {
         let service = app.state::<Service>();
         loop {
-            if service.check(now).await {
-                let _ = app.emit("public-manifest-checked", ());
-            }
+            service.check_notifying(|| notify(&app)).await;
             // Recheck the wall clock after suspend, without polling the network every minute.
             let wait = service.state.lock().await.remaining(now()).clamp(1, 60);
             tokio::time::sleep(Duration::from_secs(wait)).await;

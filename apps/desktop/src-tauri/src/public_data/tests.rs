@@ -189,7 +189,7 @@ fn local_service_contract() {
             let service = manifest::Service::new(client.clone(), root.clone(), dir.path().into());
             assert!(service.check(now).await);
             for kind in [Dataset::Spincrystals, Dataset::Characters] {
-                let expected = service.target(kind, None).await.unwrap();
+                let expected = service.target(kind, None, || {}).await.unwrap();
                 let url = root.join(kind.suffix()).unwrap();
                 let current = download(&client, url.clone(), kind, None, Some(&expected), now())
                     .await

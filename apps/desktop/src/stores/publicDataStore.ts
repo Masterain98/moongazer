@@ -38,8 +38,11 @@ export const usePublicDataStore = create<State>((set, get) => ({
     set(s => ({ reading: { ...s.reading, [kind]: true } }))
     lastCheck[kind] = check
     try {
-      const cached = await publicIndex(kind, false)
-      if (cached) set(cached)
+      const { markers, guides } = get()
+      if (Object.keys(kind === "spincrystals" ? markers : guides).length === 0) {
+        const cached = await publicIndex(kind, false)
+        if (cached) set(cached)
+      }
       if (typeof document !== "undefined" && document.hidden) {
         lastCheck[kind] = -1
         return

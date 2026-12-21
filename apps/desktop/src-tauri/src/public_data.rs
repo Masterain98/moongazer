@@ -50,14 +50,14 @@ impl Dataset {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Guide {
     // Match the API's sorted JSON keys, including a missing site's explicit null.
     hoyolab_id: Option<String>,
     miyoushe_id: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Index {
     Map {
@@ -161,7 +161,7 @@ struct Envelope<T = Index> {
     data: T,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Cached {
     root: Option<String>,
     checked_at: u64,
@@ -260,8 +260,8 @@ async fn download(
             data.version() == Some(version),
             "index differs from manifest"
         );
-    }
-    if let Some(old) = cached {
+    } else if let Some(old) = cached {
+        // Without a manifest target, a stale edge may return an older body.
         ensure!(data.updated_at() >= old.data.updated_at(), "stale index");
     }
     Ok(Some(Cached {
@@ -290,18 +290,37 @@ pub async fn public_index(
         .app_local_data_dir()
         .ok()
         .map(|dir| dir.join("cache/public").join(kind.file()));
-    let service = app.try_state::<manifest::Service>();
-    let cached = path
-        .as_deref()
-        .and_then(|p| read(p, kind))
-        .filter(|c| service.as_ref().is_none_or(|s| c.applies_to(&s.root)));
-    if !refresh {
-        return Ok(cached.map(|c| c.data));
-    }
-    let Some(service) = service else {
-        return Ok(None);
+    let Some(service) = app.try_state::<manifest::Service>() else {
+        return Ok(path
+            .as_deref()
+            .filter(|_| !refresh)
+            .and_then(|p| read(p, kind))
+            .map(|c| c.data));
     };
-    let expected = service.target(kind, cached.as_ref()).await;
+    load_index(&service, path.as_deref(), kind, refresh, || {
+        manifest::notify(&app)
+    })
+    .await
+}
+
+async fn load_index(
+    service: &manifest::Service,
+    path: Option<&Path>,
+    kind: Dataset,
+    refresh: bool,
+    notify: impl FnOnce(),
+) -> Result<Option<Index>, PublicDataError> {
+    // Keep the accepted copy even if saving it fails. Later requests must revalidate that copy.
+    let mut installed = service.installed(kind).lock().await;
+    if installed.is_none() {
+        *installed = path
+            .and_then(|p| read(p, kind))
+            .filter(|c| c.applies_to(&service.root));
+    }
+    if !refresh {
+        return Ok(installed.as_ref().map(|c| c.data.clone()));
+    }
+    let expected = service.target(kind, installed.as_ref(), notify).await;
     let url = service
         .root
         .join(kind.suffix())
@@ -310,7 +329,7 @@ pub async fn public_index(
         &service.client,
         url,
         kind,
-        cached,
+        installed.clone(),
         expected.as_deref(),
         now(),
     )
@@ -321,11 +340,13 @@ pub async fn public_index(
     };
     latest.root = Some(service.root.to_string());
     if let Some(path) = path
-        && store(&path, &latest).is_err()
+        && store(path, &latest).is_err()
     {
         tracing::warn!("public index not cached");
     }
-    Ok(Some(latest.data))
+    let data = latest.data.clone();
+    *installed = Some(latest);
+    Ok(Some(data))
 }
 
 #[derive(Deserialize)]

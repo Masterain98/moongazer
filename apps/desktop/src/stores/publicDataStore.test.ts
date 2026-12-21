@@ -30,9 +30,7 @@ describe("public index store", () => {
     await store.getState().load("spincrystals", first)
     expect(store.getState().reading.spincrystals).toBe(false)
     expect(store.getState().markers["101"]).toEqual([15])
-    read
-      .mockResolvedValueOnce({ markers: { "101": [15] } })
-      .mockResolvedValueOnce({ markers: { "101": [16] } })
+    read.mockResolvedValueOnce({ markers: { "101": [16] } })
     await store.getState().load("spincrystals")
     expect(store.getState().markers["101"]).toEqual([16])
   })
@@ -56,9 +54,7 @@ describe("public index store", () => {
     expect(read).toHaveBeenCalledTimes(2)
     checked()
     expect(read).toHaveBeenCalledTimes(2)
-    read
-      .mockResolvedValueOnce({ markers: { "101": [15] } })
-      .mockResolvedValueOnce({ markers: { "101": [75] } })
+    read.mockResolvedValueOnce({ markers: { "101": [75] } })
     await load("spincrystals")
     expect(usePublicDataStore.getState().markers["101"]).toEqual([75])
     expect(read.mock.calls.every(([kind]) => kind === "spincrystals")).toBe(true)
@@ -76,9 +72,7 @@ describe("public index store", () => {
     await load("spincrystals")
     expect(read).toHaveBeenCalledTimes(1)
     tab.hidden = false
-    read
-      .mockResolvedValueOnce({ markers: { "101": [15] } })
-      .mockResolvedValueOnce({ markers: { "101": [76] } })
+    read.mockResolvedValueOnce({ markers: { "101": [76] } })
     await load("spincrystals")
     expect(read).toHaveBeenLastCalledWith("spincrystals", true)
   })
@@ -114,4 +108,30 @@ describe("public index store", () => {
     expect(usePublicDataStore.getState().guides["10001"]?.hoyolab_id).toBe("42")
     expect(read).toHaveBeenLastCalledWith("characters", true)
   })
+
+  it.each(["spincrystals", "characters"] as const)(
+    "retains the downloaded %s index when the next refresh fails",
+    async kind => {
+      vi.useFakeTimers()
+      const store = usePublicDataStore
+      const read = vi.mocked(publicIndex)
+      const data =
+        kind === "spincrystals"
+          ? { markers: { "101": [16] } }
+          : { guides: { "10001": { miyoushe_id: "43", hoyolab_id: null } } }
+      read.mockResolvedValueOnce(null).mockResolvedValueOnce(data)
+      await store.getState().load(kind)
+
+      vi.advanceTimersByTime(6 * 60 * 1000)
+      read.mockRejectedValueOnce(new Error("offline"))
+      await store.getState().load(kind)
+      expect(read.mock.calls).toEqual([
+        [kind, false],
+        [kind, true],
+        [kind, true],
+      ])
+      expect(store.getState()).toMatchObject(data)
+      expect(store.getState().failed[kind]).toBe(true)
+    },
+  )
 })
